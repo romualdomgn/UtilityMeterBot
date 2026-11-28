@@ -17,7 +17,7 @@ from database.models import (
     METER_UNITS,
 )
 from services.access import user_can_access_apartment
-from services.calculations import calculate_billing, sanitize_billing_for_tenant
+from services.calculations import calculate_billing
 from services.notifications import (
     dispatch_notification,
     forward_meter_photo_detailed,
@@ -141,8 +141,6 @@ async def _save_meter_group(
         )
 
     billing_dict = (await calculate_billing(apt_id)).to_dict()
-    if user.role == "tenant":
-        billing_dict = sanitize_billing_for_tenant(billing_dict)
 
     return {
         "ok": True,
@@ -234,9 +232,6 @@ async def api_history(
         rows = await crud.get_all_readings(apt_id, limit=60)
         billing = (await calculate_billing(apt_id)).to_dict()
 
-    if user.role == "tenant":
-        billing = sanitize_billing_for_tenant(billing)
-
     return {
         "months": [{"year": y, "month": m} for y, m in months],
         "billing": billing,
@@ -287,7 +282,7 @@ async def api_upload_photo(
     apt_id: int,
     request: Request,
     file: UploadFile = File(...),
-    comment: str = Form(default=""),
+    comment: str = Form(default="", max_length=500),
     user: WebAppUser = Depends(get_current_user),
 ):
     if not await user_can_access_apartment(user.telegram_id, apt_id):
@@ -300,7 +295,7 @@ async def api_upload_photo(
     if content_len:
         try:
             if int(content_len) > MAX_PHOTO_BYTES + 1024 * 1024:
-                raise HTTPException(413, "Файл превышает максимально допустимый размер 15 МБ")
+                raise HTTPException(413, "Файл превышает максимально допустимый размер 10 МБ")
         except ValueError:
             pass
 
@@ -328,7 +323,7 @@ async def api_upload_photo(
         while chunk:
             total_size += len(chunk)
             if total_size > MAX_PHOTO_BYTES:
-                raise HTTPException(413, "Файл превышает максимально допустимый размер 15 МБ")
+                raise HTTPException(413, "Файл превышает максимально допустимый размер 10 МБ")
             await asyncio.to_thread(fd.write, chunk)
             chunk = await file.read(CHUNK_SIZE)
 

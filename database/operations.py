@@ -994,6 +994,45 @@ async def create_family_with_owner_atomic(
         return fam, new_owner
 
 
+async def update_family_notifications_atomic(
+    family_id: int,
+    timezone_offset: int,
+    notification_hour: int,
+    notification_minute: int,
+    actor_tg_id: int,
+) -> Family:
+    """Update per-family timezone and daily notification time atomically."""
+    if not (-12 <= timezone_offset <= 14):
+        raise ValueError("Часовой пояс должен быть в диапазоне от UTC-12 до UTC+14")
+    if not (0 <= notification_hour <= 23) or not (0 <= notification_minute <= 59):
+        raise ValueError("Некорректное время уведомлений")
+
+    async with UnitOfWork(write=True) as s:
+        await assert_can_manage_family_in_session(s, actor_tg_id, family_id)
+        fam = await s.get(Family, family_id)
+        if not fam:
+            raise LookupError("Семья не найдена")
+
+        fam.timezone_offset = timezone_offset
+        fam.notification_hour = notification_hour
+        fam.notification_minute = notification_minute
+
+        tz_sign = "+" if timezone_offset >= 0 else ""
+        s.add(AuditLog(
+            user_telegram_id=actor_tg_id,
+            family_id=family_id,
+            action="update_notifications",
+            details=(
+                f"Семья id={family_id}: уведомления в "
+                f"{notification_hour:02d}:{notification_minute:02d} (UTC{tz_sign}{timezone_offset})"
+            ),
+        ))
+        await bump_business_revision_in_session(s)
+        await s.flush()
+        await s.refresh(fam)
+        return fam
+
+
 async def rename_family_atomic(
     family_id: int,
     new_name: str,
@@ -1016,7 +1055,7 @@ async def rename_family_atomic(
             fam.name = new_name
         s.add(AuditLog(
             user_telegram_id=actor_tg_id,
-            family_id=family_id,
+            family_id=None if effective_admin else family_id,
             action="rename_family",
             details=f"Семья id={family_id}: '{old_name}' → '{new_name}'",
         ))
@@ -1155,7 +1194,7 @@ async def update_family_owner_atomic(
 
         s.add(AuditLog(
             user_telegram_id=actor_tg_id,
-            family_id=family_id,
+            family_id=None if effective_admin else family_id,
             action="update_family_owner",
             details=f"Владелец ID={owner_tg_id} (семья id={family_id}) обновлён: имя='{name}'",
         ))
@@ -1203,12 +1242,29 @@ async def delete_family_owner_atomic(
         if not target or target.family_id != family_id or target.role != "landlord":
             raise LookupError("Владелец не найден в этой семье")
 
+        is_actor_admin = bool(config.ADMIN_TELEGRAM_ID and actor_tg_id == config.ADMIN_TELEGRAM_ID)
+        is_self_delete = actor_tg_id == owner_tg_id
+        if not is_actor_admin and not is_self_delete:
+            res_cnt = await s.execute(
+                select(func.count(User.id)).where(
+                    User.family_id == family_id,
+                    User.role == "landlord",
+                )
+            )
+            if int(res_cnt.scalar() or 0) <= 1:
+                raise ConflictError("В семье должен остаться хотя бы один владелец")
+
         await s.delete(target)
+        details_msg = (
+            f"Владелец ID={owner_tg_id} самостоятельно удалился из семьи id={family_id}"
+            if is_self_delete
+            else f"Владелец ID={owner_tg_id} удалён из семьи id={family_id}"
+        )
         s.add(AuditLog(
             user_telegram_id=actor_tg_id,
             family_id=family_id,
             action="delete_family_owner",
-            details=f"Владелец ID={owner_tg_id} удалён из семьи id={family_id}",
+            details=details_msg,
         ))
         await bump_business_revision_in_session(s)
 
@@ -1369,7 +1425,7 @@ async def update_tenant_profile_atomic(
 
         s.add(AuditLog(
             user_telegram_id=actor_tg_id,
-            family_id=target.family_id,
+            family_id=None if effective_admin else target.family_id,
             action="update_tenant",
             details=f"Наниматель ID={tenant_tg_id} обновлён: имя='{name}'",
         ))

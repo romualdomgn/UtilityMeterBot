@@ -33,11 +33,11 @@ RentReminderModeLiteral = Literal["day_before", "on_day", "after_days"]
 
 
 class ProfileUpdateBody(BaseModel):
-    name: str
+    name: str = Field(max_length=120)
 
 
 class ApartmentCreateBody(BaseModel):
-    number: str
+    number: str = Field(max_length=50)
     property_type: PropertyTypeLiteral = "apartment"
     enabled_meters: list[str] | None = None
     irrigation_mode: IrrigationModeLiteral = "parallel"
@@ -49,7 +49,7 @@ class ApartmentReorderBody(BaseModel):
 
 
 class ApartmentSettingsBody(BaseModel):
-    number: str | None = None
+    number: str | None = Field(default=None, max_length=50)
     property_type: PropertyTypeLiteral | None = None
     enabled_meters: list[str] | None = None
     irrigation_mode: IrrigationModeLiteral | None = None
@@ -129,7 +129,7 @@ class MeterReplacementBody(BaseModel):
 
 class ContractBody(BaseModel):
     has_tenant: bool | None = None
-    agreement_no: str | None = None
+    agreement_no: str | None = Field(default=None, max_length=100)
     agreement_date_start: str | None = None
     agreement_date_finish: str | None = None
     rent_payment_day: int | None = None
@@ -140,31 +140,37 @@ class ContractBody(BaseModel):
 
 class TenantCreateBody(BaseModel):
     telegram_id: StrictTelegramId
-    name: str
+    name: str = Field(max_length=120)
     force_no_contract: bool = False
 
 
 class TenantUpdateBody(BaseModel):
-    name: str
+    name: str = Field(max_length=120)
 
 
 class FamilyBody(BaseModel):
-    name: str
+    name: str = Field(max_length=120)
 
 
 class FamilyInviteBody(BaseModel):
-    family_name: str
+    family_name: str = Field(max_length=120)
     owner_telegram_id: StrictTelegramId
-    owner_name: str
+    owner_name: str = Field(max_length=120)
 
 
 class FamilyOwnerBody(BaseModel):
     telegram_id: StrictTelegramId
-    name: str
+    name: str = Field(max_length=120)
 
 
 class FamilyOwnerUpdateBody(BaseModel):
-    name: str
+    name: str = Field(max_length=120)
+
+
+class NotificationSettingsBody(BaseModel):
+    timezone_offset: int = Field(ge=-12, le=14)
+    notification_hour: int = Field(ge=0, le=23)
+    notification_minute: int = Field(ge=0, le=59)
 
 
 class ExportBody(BaseModel):
@@ -178,9 +184,12 @@ def parse_iso_date(raw: str | None) -> datetime.date | None:
     raw = raw.strip()
     for fmt in ("%d.%m.%Y", "%Y-%m-%d", "%d/%m/%Y"):
         try:
-            return datetime.datetime.strptime(raw, fmt).date()
+            parsed = datetime.datetime.strptime(raw, fmt).date()
         except ValueError:
             continue
+        if not (1900 <= parsed.year <= 2100):
+            raise HTTPException(400, f"Некорректная дата: {raw} (год должен быть от 1900 до 2100)")
+        return parsed
     raise HTTPException(400, f"Неверный формат даты: {raw} (ожидается ДД.ММ.ГГГГ)")
 
 

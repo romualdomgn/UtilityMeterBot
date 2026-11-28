@@ -252,6 +252,9 @@ class Family(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     admin_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    timezone_offset: Mapped[int] = mapped_column(Integer, nullable=False, default=5)
+    notification_hour: Mapped[int] = mapped_column(Integer, nullable=False, default=15)
+    notification_minute: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at: Mapped[datetime.datetime] = mapped_column(
         DateTime, default=utcnow_naive, nullable=False
     )

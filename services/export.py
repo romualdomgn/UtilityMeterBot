@@ -41,8 +41,15 @@ def _fmt_opt(val) -> str:
     return "—" if val is None else str(val)
 
 
+def _safe_excel_text(val: str) -> str:
+    """SEC-04: neutralize spreadsheet formula injection for user-controlled text cells."""
+    if val and val[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{val}"
+    return val
+
+
 def _safe_sheet_title(raw: str, used: set[str]) -> str:
-    cleaned = re.sub(r"[\/*?:\[\]]", "_", raw).strip() or "Объект"
+    cleaned = re.sub(r"[\\/*?:\[\]]", "_", raw).strip() or "Объект"
     base = cleaned[:31]
     if base not in used:
         used.add(base)
@@ -111,11 +118,13 @@ def _build_excel_sync(snapshots: list[dict], filepath: Path) -> Path:
         first = False
 
         ws.append([
-            snap["title"],
-            f"Договор: {snap['agreement_no']}",
+            _safe_excel_text(snap["title"]),
+            _safe_excel_text(f"Договор: {snap['agreement_no']}"),
             f"Срок: {snap['agreement_start']} — {snap['agreement_finish']}",
         ])
         ws["A1"].font = bold_font
+        for _col in ("A1", "B1", "C1"):
+            ws[_col].data_type = "s"
         ws.append([])
 
         billing = snap["billing"]

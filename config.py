@@ -14,7 +14,7 @@ load_dotenv(ENV_FILE)
 
 
 def _normalize_webapp_url(raw: str | None) -> str:
-    url = (raw or "https://utility-meter.litvinov.uk").strip().rstrip("/")
+    url = (raw or "").strip().rstrip("/")
     if url and not url.startswith(("http://", "https://")):
         url = f"https://{url}"
     return url
@@ -43,6 +43,7 @@ ADMIN_TELEGRAM_ID: int = int(os.getenv("ADMIN_TELEGRAM_ID", "0") or "0")
 DROP_PENDING_UPDATES: bool = _env_bool("DROP_PENDING_UPDATES", default=False)
 REPOSITORY: str = (os.getenv("REPOSITORY") or "").strip()
 TG_USERNAME: str = (os.getenv("TgUserName") or os.getenv("TG_USERNAME") or "").strip()
+BOT_USERNAME: str = ""
 
 # ── Database ──────────────────────────────────────────────────────────
 DATABASE_URL: str = os.getenv(
@@ -51,9 +52,11 @@ DATABASE_URL: str = os.getenv(
 )
 SQLITE_BUSY_TIMEOUT_MS: int = int(os.getenv("SQLITE_BUSY_TIMEOUT_MS", "5000"))
 
-# ── Timezone ──────────────────────────────────────────────────────────
-TIMEZONE_OFFSET: int = int(os.getenv("TIMEZONE_OFFSET", "5"))
-BOT_TZ: datetime.timezone = datetime.timezone(datetime.timedelta(hours=TIMEZONE_OFFSET))
+# ── Timezone (default fallback; per-family timezone & time are stored in SQLite) ─
+DEFAULT_TIMEZONE_OFFSET: int = 5
+DEFAULT_NOTIFICATION_HOUR: int = 15
+DEFAULT_NOTIFICATION_MINUTE: int = 0
+BOT_TZ: datetime.timezone = datetime.timezone(datetime.timedelta(hours=DEFAULT_TIMEZONE_OFFSET))
 
 
 def local_today() -> datetime.date:
@@ -73,7 +76,7 @@ EXPORT_DIR = DATA_DIR / "exports"
 PHOTOS_DIR = DATA_DIR / "photos"
 BACKUP_RETENTION_DAYS: int = int(os.getenv("BACKUP_RETENTION_DAYS", "60"))
 PHOTO_RETENTION_DAYS: int = int(os.getenv("PHOTO_RETENTION_DAYS", "30"))
-MAX_PHOTO_BYTES: int = 15 * 1024 * 1024
+MAX_PHOTO_BYTES: int = 10 * 1024 * 1024
 
 for _d in (DATA_DIR, BACKUP_DIR, EXPORT_DIR):
     _d.mkdir(parents=True, exist_ok=True)

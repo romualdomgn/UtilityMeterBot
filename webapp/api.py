@@ -35,31 +35,89 @@ def render_index_html() -> str:
     return html
 
 
-def create_web_app(bot, bg_tasks: BackgroundTaskManager | None = None) -> FastAPI:
-    app = FastAPI(title="Utility Meter Web App")
+class _BodyTooLargeError(Exception):
+    pass
+
+
+class RequestBodyLimitMiddleware:
+    """SEC-02 & BUG-03: enforce request body size limits for both Content-Length and chunked bodies."""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http" or scope.get("method") not in ("POST", "PUT", "PATCH"):
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        is_photo = path.endswith("/photo")
+        limit = (config.MAX_PHOTO_BYTES + 1024 * 1024) if is_photo else MAX_JSON_BODY_BYTES
+        msg = (
+            "Файл превышает максимально допустимый размер 10 МБ"
+            if is_photo
+            else "Размер тела запроса превышает допустимый лимит"
+        )
+
+        headers = {k.lower(): v for k, v in scope.get("headers", [])}
+        raw_cl = headers.get(b"content-length")
+        if raw_cl is not None:
+            try:
+                cl_val = int(raw_cl.decode("ascii"))
+                if cl_val < 0:
+                    raise ValueError
+            except (UnicodeDecodeError, ValueError):
+                resp = JSONResponse(status_code=400, content={"detail": "Некорректный заголовок Content-Length"})
+                await resp(scope, receive, send)
+                return
+            if cl_val > limit:
+                resp = JSONResponse(status_code=413, content={"detail": msg})
+                await resp(scope, receive, send)
+                return
+
+        received_bytes = 0
+        response_started = False
+
+        async def limited_receive():
+            nonlocal received_bytes
+            message = await receive()
+            if message["type"] == "http.request":
+                body = message.get("body", b"")
+                received_bytes += len(body)
+                if received_bytes > limit:
+                    raise _BodyTooLargeError()
+            return message
+
+        async def tracked_send(message):
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, tracked_send)
+        except _BodyTooLargeError:
+            if not response_started:
+                resp = JSONResponse(status_code=413, content={"detail": msg})
+                await resp(scope, receive, send)
+
+
+def create_web_app(
+    bot,
+    bg_tasks: BackgroundTaskManager | None = None,
+    bot_username: str | None = None,
+) -> FastAPI:
+    app = FastAPI(
+        title="Utility Meter Web App",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
     app.state.bot = bot
     app.state.bg_tasks = bg_tasks or BackgroundTaskManager()
+    app.state.bot_username = (bot_username if bot_username is not None else config.BOT_USERNAME).lstrip("@")
 
-    @app.middleware("http")
-    async def enforce_request_body_limits(request: Request, call_next):
-        """P2-11 & P2-19: reject oversized payloads before multipart/JSON parsing."""
-        if request.method in ("POST", "PUT", "PATCH"):
-            content_len = request.headers.get("content-length")
-            if content_len:
-                try:
-                    size = int(content_len)
-                except ValueError:
-                    return JSONResponse(status_code=400, content={"detail": "Некорректный заголовок Content-Length"})
-                is_photo = request.url.path.endswith("/photo")
-                limit = (config.MAX_PHOTO_BYTES + 1024 * 1024) if is_photo else MAX_JSON_BODY_BYTES
-                if size > limit:
-                    msg = (
-                        "Файл превышает максимально допустимый размер 15 МБ"
-                        if is_photo
-                        else "Размер тела запроса превышает допустимый лимит"
-                    )
-                    return JSONResponse(status_code=413, content={"detail": msg})
-        return await call_next(request)
+    app.add_middleware(RequestBodyLimitMiddleware)
 
     @app.middleware("http")
     async def disable_static_cache(request: Request, call_next):

@@ -72,19 +72,53 @@ def _list_finished_backups(backup_dir: Path) -> list[Path]:
 
 
 def _rotate_backups_sync(backup_dir: Path, retention_days: int) -> int:
-    """Remove backups older than retention_days while always keeping the newest backup."""
-    backups = _list_finished_backups(backup_dir)
-    if len(backups) <= 1:
-        return 0
+    """Remove backups older than retention_days while always keeping the newest scheduled backup."""
     cutoff = time.time() - retention_days * 86400
     removed = 0
-    for old_file in backups[1:]:
+
+    backups = _list_finished_backups(backup_dir)
+    if len(backups) > 1:
+        for old_file in backups[1:]:
+            try:
+                if old_file.stat().st_mtime < cutoff:
+                    old_file.unlink()
+                    removed += 1
+            except OSError as e:
+                logger.warning("Failed to remove expired backup %s: %s", old_file.name, e)
+
+    # DB-02: also rotate pre-update safety snapshots older than retention_days
+    for pattern in ("pre_update_*.db", "pre_rent_pay_*.db"):
+        for pre_file in backup_dir.glob(pattern):
+            try:
+                if pre_file.stat().st_mtime < cutoff:
+                    pre_file.unlink()
+                    removed += 1
+            except OSError as e:
+                logger.warning("Failed to remove expired pre-update backup %s: %s", pre_file.name, e)
+    return removed
+
+
+def _cleanup_stale_exports_sync() -> int:
+    """DB-02: remove orphaned temp export/family-backup files left after an unclean shutdown."""
+    export_dir = config.EXPORT_DIR
+    if not export_dir.exists():
+        return 0
+    removed = 0
+    for path in export_dir.iterdir():
+        if not path.is_file():
+            continue
         try:
-            if old_file.stat().st_mtime < cutoff:
-                old_file.unlink()
-                removed += 1
+            path.unlink()
+            removed += 1
         except OSError as e:
-            logger.warning("Failed to remove expired backup %s: %s", old_file.name, e)
+            logger.warning("Failed to remove stale export %s: %s", path.name, e)
+    return removed
+
+
+async def cleanup_stale_exports() -> int:
+    removed = await asyncio.to_thread(_cleanup_stale_exports_sync)
+    if removed:
+        logger.info("Cleaned up %d stale export file(s) on startup", removed)
     return removed
 
 

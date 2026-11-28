@@ -37,7 +37,9 @@ from webapp.schemas import (
     FamilyBody,
     FamilyInviteBody,
     FamilyOwnerBody,
+    ExportBody,
     FamilyOwnerUpdateBody,
+    NotificationSettingsBody,
     MeterDeviceItemBody,
     MeterDevicesUpdateBody,
     MeterReplacementBody,
@@ -296,8 +298,11 @@ async def test_medium_01_tenant_cannot_see_tariffs_or_billing_money(temp_db):
     assert "grand_total" in detail["billing"]
     assert "cost" in detail["billing"]["meters"]["cold_water"]
 
+    # SEC-01: tenant sees both consumption and ruble costs in Dashboard and History
     hist = await read_router.api_history(apt.id, year=None, month=None, user=tenant)
-    assert "grand_total" not in hist["billing"]
+    assert "grand_total" in hist["billing"]
+    assert "water_total" in hist["billing"]
+    assert "cost" in hist["billing"]["meters"]["cold_water"]
 
     with pytest.raises(HTTPException) as exc:
         await apt_router.api_tariff_history(apt.id, user=tenant)
@@ -1171,7 +1176,7 @@ def test_ui_strings_and_removed_photo_storage_notice():
     assert 'id="btn-admin-about"' in app_js
     assert 'id="btn-admin-help"' in app_js
     assert "📖 Как пользоваться приложением" in app_js
-    assert "APP_GUIDE_TOPICS" in app_js
+    assert "function getAppGuideTopics(" in app_js
     assert "function openAboutAppModal(" in app_js
     assert "function openAppGuideModal(" in app_js
     assert "Выгрузка базы данных" in app_js
@@ -1197,7 +1202,7 @@ def test_ui_strings_and_removed_photo_storage_notice():
     assert "приходят только владельцам внутри семьи." in app_js
     assert "владелец может подтвердить корректировку ошибочного ввода" in app_js
     assert "владелец может отредактировать любую сохранённую запись" in app_js
-    assert "нанимателю и владельцу в 15:00 UTC+5" in app_js
+    assert "нанимателю и владельцу в ${notifAt}" in app_js
     assert "удалить нанимателя с прекращением доступа к боту" in app_js
     assert "укажите серийный номер счётчика, дату следующей поверки и выберите сроки уведомлений." in app_js
     assert "выберите заменяемый счётчик, введите конечное показание старого и начальное показание нового счётчика." in app_js
@@ -1207,11 +1212,23 @@ def test_ui_strings_and_removed_photo_storage_notice():
     assert 'id="btn-invite-family"' in app_js
     assert 'id: "modal-invite-family"' in app_js
     assert "Скопируйте текст ниже и перешлите в Телеграм тому, кого вы только что добавили как владельца в новую семью" in app_js
-    assert "@TG_Utility_Meter_bot" in app_js
-    assert "https://t.me/TG_Utility_Meter_bot" in app_js
+    assert "TG_Utility_Meter_bot" in app_js
+    assert "https://t.me/${cleanUser}" in app_js
     assert "➕ Создание новой семьи и владельца" in app_js
-    guide_slice = app_js[app_js.index("const APP_GUIDE_TOPICS = ["):app_js.index("function buildAboutAppHtml()")]
+    guide_slice = app_js[app_js.index("function getAppGuideTopics()"):app_js.index("function buildAboutAppHtml()")]
     assert "админ" not in guide_slice.lower()
+    # BUG-03 (10 MB), BUG-04 (no silent clear), BUG-05 (notifications + city timezones), BUG-08 (roundCostHalfUp)
+    assert "до 10 МБ" in app_js
+    assert "до 15 МБ" not in app_js
+    assert 'id="btn-open-notifications"' in app_js
+    assert "🔔 Настройка уведомлений" in app_js
+    assert "Москва (UTC+3)" in app_js
+    assert "Магнитогорск (UTC+5)" in app_js
+    assert "Магадан (UTC+11)" in app_js
+    assert "Петропавловск-Камчатский (UTC+12)" in app_js
+    assert "function roundCostHalfUp(" in app_js
+    assert "initial-clear-err" in app_js
+    assert "tariff-clear-err" in app_js
     # Phone number inputs/masks removed everywhere from UI and schemas
     assert "phone" not in app_js.lower()
     assert "телефон" not in app_js.lower()
@@ -1583,3 +1600,336 @@ async def test_p2_05_p2_08_p2_09_p2_11_deeplink_irrigation_midnight_and_heic(tem
     with pytest.raises(HTTPException) as exc_heic:
         await read_router.api_upload_photo(apt.id, req, file=heic, comment="", user=admin)
     assert exc_heic.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_bug01_admin_must_select_family_when_multiple_exist(temp_db):
+    fam1 = await crud.create_family("Семья 1")
+    fam2 = await crud.create_family("Семья 2")
+    admin = WebAppUser(telegram_id=100, role="admin", family_id=None, name="Admin")
+
+    # Without family_id when 2 families exist -> 400
+    with pytest.raises(HTTPException) as exc:
+        await apt_router.api_create_apartment(
+            ApartmentCreateBody(number="55"),
+            user=admin,
+        )
+    assert exc.value.status_code == 400
+
+    # With explicit family_id -> created in requested family
+    res = await apt_router.api_create_apartment(
+        ApartmentCreateBody(number="55", family_id=fam2.id),
+        user=admin,
+    )
+    assert res["ok"] is True
+    assert res["apartment"]["family_id"] == fam2.id
+
+
+@pytest.mark.asyncio
+async def test_bug02_last_owner_can_self_delete_cleanly(temp_db):
+    fam = await crud.create_family("Семья Одного")
+    await crud.get_or_create_user(201, name="Единственный владелец", role="landlord", family_id=fam.id)
+    landlord = WebAppUser(telegram_id=201, role="landlord", family_id=fam.id, name="Единственный владелец")
+
+    # Self-deletion of the last owner in the family is permitted
+    res = await fam_router.api_delete_family_owner(fam.id, 201, user=landlord)
+    assert res["ok"] is True
+    assert res["self_deleted"] is True
+    assert await crud.get_user_by_telegram_id(201) is None
+
+    # After self-deletion, user loses access
+    allowed, _, role, _ = await access.resolve_user_access(201)
+    assert allowed is False
+    assert role == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_sec02_chunked_limit_sec03_docs_disabled_and_sec06_non_ascii_hash(temp_db, monkeypatch):
+    from webapp.api import RequestBodyLimitMiddleware, create_web_app
+
+    # SEC-03: Swagger/Redoc/OpenAPI disabled
+    app = create_web_app(DummyBot(), bot_username="MyTestBot")
+    assert app.docs_url is None
+    assert app.redoc_url is None
+    assert app.openapi_url is None
+    assert app.state.bot_username == "MyTestBot"
+
+    # SEC-02: chunked body without Content-Length exceeding 1 MB returns 413 without reading all chunks
+    chunks_read = 0
+
+    async def inner_app(scope, receive, send):
+        while True:
+            msg = await receive()
+            if not msg.get("more_body", False):
+                break
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    mw = RequestBodyLimitMiddleware(inner_app)
+    sent_msgs: list[dict] = []
+
+    async def chunked_receive():
+        nonlocal chunks_read
+        chunks_read += 1
+        return {"type": "http.request", "body": b"x" * (600 * 1024), "more_body": chunks_read < 5}
+
+    async def capture_send(msg):
+        sent_msgs.append(msg)
+
+    scope = {"type": "http", "method": "POST", "path": "/api/families", "headers": []}
+    await mw(scope, chunked_receive, capture_send)
+    assert sent_msgs[0]["status"] == 413
+    assert chunks_read == 2  # aborted on the 2nd 600KB chunk (>1MB)
+
+    # SEC-06: non-ASCII hash in initData returns 401 (never TypeError/500)
+    monkeypatch.setattr(config, "TELEGRAM_BOT_TOKEN", "123:TESTTOKEN")
+    with pytest.raises(HTTPException) as exc_na:
+        validate_init_data("auth_date=1700000000&user=%7B%7D&hash=приветмир")
+    assert exc_na.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_exc01_scheduler_isolation_and_parse_iso_date_year_bounds(temp_db, monkeypatch):
+    from webapp.schemas import parse_iso_date
+
+    # EXC-01: out-of-range years rejected with 400
+    for bad_date in ("01.01.0001", "01.01.1899", "01.01.2101", "31.12.9999"):
+        with pytest.raises(HTTPException) as exc_yr:
+            parse_iso_date(bad_date)
+        assert exc_yr.value.status_code == 400
+
+    assert parse_iso_date("28.11.2026") == datetime.date(2026, 11, 28)
+
+    # EXC-01: one broken apartment does NOT abort verification reminders for other apartments
+    fam = await crud.create_family("Семья")
+    apt1 = await crud.create_apartment("1", fam.id, enabled_meters=["cold_water"])
+    apt2 = await crud.create_apartment("2", fam.id, enabled_meters=["cold_water"])
+    await crud.get_or_create_user(201, name="Владелец", role="landlord", family_id=fam.id)
+
+    await operations.upsert_meter_devices_atomic(
+        apt1.id,
+        [{"meter_type": "cold_water", "serial_number": "BAD", "verification_due_date": datetime.date(1, 1, 1), "notify_intervals": ["6m"]}],
+        100,
+    )
+    await operations.upsert_meter_devices_atomic(
+        apt2.id,
+        [{"meter_type": "cold_water", "serial_number": "GOOD", "verification_due_date": datetime.date(2027, 5, 25), "notify_intervals": ["6m"]}],
+        100,
+    )
+
+    bot = DummyBot()
+    await scheduler.check_meter_verifications(bot, today=datetime.date(2026, 11, 25))
+    assert len(bot.sent) == 1
+    assert bot.sent[0]["chat_id"] == 201
+    assert "GOOD" in bot.sent[0]["text"]
+
+
+@pytest.mark.asyncio
+async def test_bug03_10mb_limit_bug06_private_filter_and_val01_max_lengths(temp_db):
+    assert config.MAX_PHOTO_BYTES == 10 * 1024 * 1024
+
+    # BUG-06: bot_handlers router restricts message handlers to private chats
+    obs_handler = getattr(bot_handlers.router.message, "_handler", None)
+    assert obs_handler is not None and len(obs_handler.filters) >= 1
+    private_ok, _ = await obs_handler.check(SimpleNamespace(chat=SimpleNamespace(type="private")))
+    group_ok, _ = await obs_handler.check(SimpleNamespace(chat=SimpleNamespace(type="group")))
+    assert private_ok is True
+    assert group_ok is False
+
+    # VAL-01: schema max_length bounds reject oversized strings
+    with pytest.raises(ValidationError):
+        FamilyBody(name="A" * 121)
+    with pytest.raises(ValidationError):
+        ContractBody(agreement_no="N" * 101)
+    with pytest.raises(ValidationError):
+        ApartmentCreateBody(number="X" * 51)
+
+
+@pytest.mark.asyncio
+async def test_bug05_family_notification_settings_and_bug07_past_days_catchup(temp_db, tmp_path, monkeypatch):
+    from database.session import _run_sqlite_migrations
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    # 1. Safe SQLite migration adds timezone_offset, notification_hour, notification_minute with defaults
+    leg_db = tmp_path / "leg_notif.db"
+    eng = create_async_engine(f"sqlite+aiosqlite:///{leg_db}", future=True)
+    async with eng.begin() as conn:
+        await conn.execute(text("CREATE TABLE families (id INTEGER PRIMARY KEY, name VARCHAR(120) NOT NULL)"))
+        await conn.execute(text("INSERT INTO families VALUES (1, 'Старая семья')"))
+        await conn.run_sync(_run_sqlite_migrations)
+        row = (await conn.execute(text("SELECT timezone_offset, notification_hour, notification_minute FROM families WHERE id = 1"))).fetchone()
+    await eng.dispose()
+    assert row == (5, 15, 0)
+
+    # 2. Landlord updates notification settings (Moscow UTC+3, 09:30)
+    fam = await crud.create_family("Московская семья")
+    apt = await crud.create_apartment("12", fam.id, enabled_meters=["cold_water"])
+    await crud.get_or_create_user(201, name="Владелец", role="landlord", family_id=fam.id)
+    landlord = WebAppUser(telegram_id=201, role="landlord", family_id=fam.id, name="Владелец")
+
+    upd = await fam_router.api_update_family_notifications(
+        fam.id,
+        NotificationSettingsBody(timezone_offset=3, notification_hour=9, notification_minute=30),
+        user=landlord,
+    )
+    assert upd["ok"] is True
+    assert upd["notification_settings"] == {
+        "family_id": fam.id,
+        "timezone_offset": 3,
+        "notification_hour": 9,
+        "notification_minute": 30,
+    }
+
+    detail = await apt_router.api_apartment_detail(apt.id, user=landlord)
+    assert detail["notification_settings"]["timezone_offset"] == 3
+    assert detail["notification_settings"]["notification_hour"] == 9
+    assert detail["notification_settings"]["notification_minute"] == 30
+
+    # 3. Per-family scheduler tick respects Moscow 09:30 (UTC 06:30)
+    await crud.update_apartment(apt.id, water_submission_day=20)
+    bot_early = DummyBot()
+    # 06:15 UTC = 09:15 Moscow (before 09:30 -> must NOT fire)
+    await scheduler.run_family_notifications_tick(
+        bot_early, now_utc=datetime.datetime(2026, 11, 20, 6, 15, tzinfo=datetime.timezone.utc)
+    )
+    assert bot_early.sent == []
+
+    bot_on_time = DummyBot()
+    # 06:30 UTC = 09:30 Moscow -> fires!
+    await scheduler.run_family_notifications_tick(
+        bot_on_time, now_utc=datetime.datetime(2026, 11, 20, 6, 30, tzinfo=datetime.timezone.utc)
+    )
+    assert len(bot_on_time.sent) == 1
+    assert bot_on_time.sent[0]["chat_id"] == 201
+
+    # 4. BUG-07: Past-day catch-up delivers missed exact-date lease reminder from 2 days ago
+    async with crud.UnitOfWork(write=True) as s:
+        await s.execute(
+            text("UPDATE apartments SET created_at = '2026-10-01 00:00:00', agreement_no = '77', agreement_date_start = '2026-01-01', agreement_date_finish = '2026-11-28' WHERE id = :aid"),
+            {"aid": apt.id},
+        )
+    bot_catch = DummyBot()
+    # Today is Nov 23 Moscow; 7-day lease notice was due Nov 21 (2 days ago)
+    await scheduler.run_family_notifications_tick(
+        bot_catch,
+        now_utc=datetime.datetime(2026, 11, 23, 5, 0, tzinfo=datetime.timezone.utc),
+        include_past_days=3,
+    )
+    assert any("28.11.2026" in m["text"] for m in bot_catch.sent)
+
+
+@pytest.mark.asyncio
+async def test_sec04_excel_safety_exc02_502_and_export_family_isolation(temp_db, tmp_path, monkeypatch):
+    from aiogram.exceptions import TelegramBadRequest
+    from aiogram.methods import SendDocument
+    from openpyxl import load_workbook
+    from services import export as exp_svc
+
+    exp_dir = tmp_path / "exp_iso"
+    exp_dir.mkdir()
+    monkeypatch.setattr(exp_svc, "EXPORT_DIR", exp_dir)
+    monkeypatch.setattr(config, "EXPORT_DIR", exp_dir)
+
+    # SEC-04: backslash in sheet title and formula injection neutralized
+    used: set[str] = set()
+    title = exp_svc._safe_sheet_title(r"Дом/A", used)
+    assert "\\" not in title and "/" not in title
+    assert exp_svc._safe_excel_text("=SUM(A1:A2)") == "'=SUM(A1:A2)"
+    assert exp_svc._safe_excel_text("+1+1") == "'+1+1"
+
+    # Family isolation in Excel AND PDF exports for landlord
+    fam_a = await crud.create_family("Семья Альфа")
+    fam_b = await crud.create_family("Семья Бета")
+    apt_a = await crud.create_apartment(r"101\A", fam_a.id, enabled_meters=["cold_water"])
+    apt_b = await crud.create_apartment("999_CHUZHOY", fam_b.id, enabled_meters=["cold_water"])
+    await crud.update_apartment(apt_a.id, agreement_no="=CMD('calc')")
+    await crud.update_apartment(apt_b.id, agreement_no="SECRET_B_CONTRACT")
+    await crud.get_or_create_user(201, name="Владелец А", role="landlord", family_id=fam_a.id)
+    await crud.get_or_create_user(202, name="Владелец Б", role="landlord", family_id=fam_b.id)
+    landlord_a = WebAppUser(telegram_id=201, role="landlord", family_id=fam_a.id, name="Владелец А")
+
+    # Cross-family apartment export is blocked with 403
+    with pytest.raises(HTTPException) as exc_403:
+        await admin_router.api_export(ExportBody(format="excel", apartment_id=apt_b.id), make_request(), user=landlord_a)
+    assert exc_403.value.status_code == 403
+
+    # Capture generated Excel & PDF before unlink via a custom bot
+    captured_xlsx_bytes: list[bytes] = []
+    captured_pdf_bytes: list[bytes] = []
+
+    class CaptureBot(DummyBot):
+        async def send_document(self, **kwargs) -> None:
+            doc = kwargs["document"]
+            p = Path(doc.path)
+            if p.suffix == ".xlsx":
+                captured_xlsx_bytes.append(p.read_bytes())
+            elif p.suffix == ".pdf":
+                captured_pdf_bytes.append(p.read_bytes())
+            await super().send_document(**kwargs)
+
+    cbot = CaptureBot()
+    res_xl = await admin_router.api_export(ExportBody(format="excel", apartment_id=None), make_request(cbot), user=landlord_a)
+    assert res_xl["ok"] is True
+    assert len(captured_xlsx_bytes) == 1
+    assert list(exp_dir.glob("*")) == []  # temp file cleaned up
+
+    # Verify Excel workbook has ONLY Family A's sheet & data, no formula, and ZERO Family B data
+    wb_path = tmp_path / "check.xlsx"
+    wb_path.write_bytes(captured_xlsx_bytes[0])
+    wb = load_workbook(str(wb_path))
+    assert len(wb.sheetnames) == 1
+    ws = wb.active
+    all_cells = [str(cell.value or "") for row in ws.iter_rows() for cell in row]
+    joined = " ".join(all_cells)
+    assert r"101\A" in joined
+    assert "999_CHUZHOY" not in joined
+    assert "SECRET_B_CONTRACT" not in joined
+    assert ws["B1"].data_type == "s"
+
+    # Verify PDF export succeeds and contains ONLY Family A (temp file also cleaned up)
+    res_pdf = await admin_router.api_export(ExportBody(format="pdf", apartment_id=None), make_request(cbot), user=landlord_a)
+    assert res_pdf["ok"] is True
+    assert len(captured_pdf_bytes) == 1
+    assert b"999_CHUZHOY" not in captured_pdf_bytes[0]
+    assert list(exp_dir.glob("*")) == []
+
+    # EXC-02: TelegramAPIError in send_document returns 502 and cleans up temp file
+    class FailingBot(DummyBot):
+        async def send_document(self, **kwargs) -> None:
+            raise TelegramBadRequest(method=SendDocument(chat_id=201, document="x"), message="chat not found")
+
+    with pytest.raises(HTTPException) as exc_502:
+        await admin_router.api_export(ExportBody(format="excel", apartment_id=apt_a.id), make_request(FailingBot()), user=landlord_a)
+    assert exc_502.value.status_code == 502
+    assert "/start" in exc_502.value.detail
+    assert list(exp_dir.glob("*")) == []
+
+
+@pytest.mark.asyncio
+async def test_db02_stale_exports_cleanup_and_pre_update_backup_rotation(tmp_path, monkeypatch):
+    bdir = tmp_path / "bks"
+    edir = tmp_path / "exps"
+    bdir.mkdir()
+    edir.mkdir()
+    monkeypatch.setattr(config, "BACKUP_DIR", bdir)
+    monkeypatch.setattr(config, "EXPORT_DIR", edir)
+
+    # Stale export files cleaned on startup
+    stale = edir / "orphan_report.xlsx"
+    stale.write_bytes(b"stale")
+    removed_exp = await backup.cleanup_stale_exports()
+    assert removed_exp == 1
+    assert not stale.exists()
+
+    # Expired pre_update_*.db rotated out alongside old scheduled backups
+    old_pre = bdir / "pre_update_20250101_000000.db"
+    fresh_pre = bdir / "pre_update_20261128_000000.db"
+    old_pre.write_bytes(b"old")
+    fresh_pre.write_bytes(b"new")
+    old_ts = time.time() - 70 * 86400
+    os.utime(old_pre, (old_ts, old_ts))
+
+    removed_bk = backup._rotate_backups_sync(bdir, retention_days=60)
+    assert removed_bk == 1
+    assert not old_pre.exists()
+    assert fresh_pre.exists()

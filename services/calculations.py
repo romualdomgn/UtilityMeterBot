@@ -335,7 +335,7 @@ async def get_month_base_info(
     year: int | None = None,
     month: int | None = None,
 ) -> dict[str, dict]:
-    """HIGH-01 & P2-10: per-meter calendar month baseline and replacement offset from a single read snapshot."""
+    """HIGH-01 & P2-10: per-meter calendar month baseline and replacement offset in a single read session."""
     today = local_today()
     target_year = year or today.year
     target_month = month or today.month

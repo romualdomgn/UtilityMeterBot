@@ -51,6 +51,9 @@ METER_READING_MIGRATIONS = (
 
 FAMILY_MIGRATIONS = (
     ("admin_name", "ALTER TABLE families ADD COLUMN admin_name VARCHAR(120)"),
+    ("timezone_offset", "ALTER TABLE families ADD COLUMN timezone_offset INTEGER NOT NULL DEFAULT 5"),
+    ("notification_hour", "ALTER TABLE families ADD COLUMN notification_hour INTEGER NOT NULL DEFAULT 15"),
+    ("notification_minute", "ALTER TABLE families ADD COLUMN notification_minute INTEGER NOT NULL DEFAULT 0"),
 )
 
 USER_MIGRATIONS = (

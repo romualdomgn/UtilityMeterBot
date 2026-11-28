@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import logging
 
+from aiogram.exceptions import TelegramAPIError
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from config import BOT_TZ
@@ -42,20 +43,25 @@ async def api_export(
     if user.telegram_id in _INFLIGHT_HEAVY_USERS:
         raise HTTPException(429, "Предыдущая выгрузка ещё выполняется. Дождитесь завершения.")
 
-    if body.apartment_id:
-        if not await user_can_access_apartment(user.telegram_id, body.apartment_id):
-            raise HTTPException(403, "Нет доступа к объекту недвижимости")
-        apt = await crud.get_apartment(body.apartment_id)
-        apartments = [apt] if apt else []
-    else:
-        apartments = await get_accessible_apartments(user.telegram_id)
-
-    if not apartments:
-        raise HTTPException(400, "Нет объектов недвижимости для выгрузки")
-
+    # ASYNC-02: register inflight user before any await to close concurrent export race
     _INFLIGHT_HEAVY_USERS.add(user.telegram_id)
     filepath = None
     try:
+        if body.apartment_id:
+            if not await user_can_access_apartment(user.telegram_id, body.apartment_id):
+                raise HTTPException(403, "Нет доступа к объекту недвижимости")
+            apt = await crud.get_apartment(body.apartment_id)
+            apartments = [apt] if apt else []
+        else:
+            apartments = await get_accessible_apartments(user.telegram_id)
+
+        # Defense-in-depth: strictly filter landlord exports to their own family_id
+        if not is_admin(user.telegram_id):
+            apartments = [a for a in apartments if user.family_id is not None and a.family_id == user.family_id]
+
+        if not apartments:
+            raise HTTPException(400, "Нет объектов недвижимости для выгрузки")
+
         if body.format == "excel":
             filepath = await generate_excel_report(apartments)
             caption = "📊 Выгрузка показаний (Excel)"
@@ -64,13 +70,22 @@ async def api_export(
             caption = "📄 Выгрузка показаний (PDF)"
 
         # P1-03: re-verify current access before delivering generated file
-        allowed, reason, cur_role, _ = await resolve_user_access(user.telegram_id)
+        allowed, reason, cur_role, cur_db_user = await resolve_user_access(user.telegram_id)
         if not allowed or cur_role not in ("admin", "landlord"):
             raise HTTPException(403, reason or "Нет доступа")
+        if cur_role == "landlord" and (not cur_db_user or cur_db_user.family_id != user.family_id):
+            raise HTTPException(403, "Нет доступа к данным семьи")
         if body.apartment_id and not await user_can_access_apartment(user.telegram_id, body.apartment_id):
             raise HTTPException(403, "Нет доступа к объекту недвижимости")
 
-        await send_document_to_user(request.app.state.bot, user.telegram_id, filepath, caption)
+        try:
+            await send_document_to_user(request.app.state.bot, user.telegram_id, filepath, caption)
+        except TelegramAPIError as e:
+            logger.warning("Failed to deliver export document to %s: %s", user.telegram_id, e)
+            raise HTTPException(
+                502,
+                "Не удалось отправить файл в чат бота. Откройте чат с ботом, нажмите /start и повторите.",
+            )
         filename = filepath.name
     finally:
         _INFLIGHT_HEAVY_USERS.discard(user.telegram_id)
@@ -146,9 +161,16 @@ async def api_admin_backup(request: Request, user: WebAppUser = Depends(get_curr
                 if created_new
                 else "💾 Актуальная резервная копия БД (изменений с последнего бэкапа не было)"
             )
-            await send_document_to_user(
-                request.app.state.bot, user.telegram_id, filepath, caption
-            )
+            try:
+                await send_document_to_user(
+                    request.app.state.bot, user.telegram_id, filepath, caption
+                )
+            except TelegramAPIError as e:
+                logger.warning("Failed to deliver backup document to %s: %s", user.telegram_id, e)
+                raise HTTPException(
+                    502,
+                    "Не удалось отправить файл в чат бота. Откройте чат с ботом, нажмите /start и повторите.",
+                )
             await crud.add_audit_log(
                 user.telegram_id,
                 "manual_backup",
@@ -168,12 +190,19 @@ async def api_admin_backup(request: Request, user: WebAppUser = Depends(get_curr
             if not allowed or cur_role != "landlord" or not cur_db_user or cur_db_user.family_id != user.family_id:
                 raise HTTPException(403, reason or "Нет доступа")
 
-            await send_document_to_user(
-                request.app.state.bot,
-                user.telegram_id,
-                filepath,
-                "💾 Резервная копия базы данных (ваша семья)",
-            )
+            try:
+                await send_document_to_user(
+                    request.app.state.bot,
+                    user.telegram_id,
+                    filepath,
+                    "💾 Резервная копия базы данных (ваша семья)",
+                )
+            except TelegramAPIError as e:
+                logger.warning("Failed to deliver family backup to %s: %s", user.telegram_id, e)
+                raise HTTPException(
+                    502,
+                    "Не удалось отправить файл в чат бота. Откройте чат с ботом, нажмите /start и повторите.",
+                )
             filename = filepath.name
         finally:
             if filepath is not None:

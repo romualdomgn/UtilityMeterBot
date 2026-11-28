@@ -13,6 +13,7 @@ from aiogram.enums import ParseMode
 from aiogram.types import BotCommand, MenuButtonWebApp, WebAppInfo
 
 from bot_handlers import router as bot_router
+import config
 from config import (
     ADMIN_TELEGRAM_ID,
     DROP_PENDING_UPDATES,
@@ -23,6 +24,7 @@ from config import (
 )
 from database import crud
 from database.session import init_db
+from services.backup import cleanup_stale_exports
 from services.notifications import BackgroundTaskManager, build_webapp_url
 from services.scheduler import run_missed_jobs_on_startup, setup_scheduler
 from webapp.api import create_web_app
@@ -78,25 +80,32 @@ async def setup_bot_ui(bot: Bot) -> None:
 async def main() -> None:
     if not TELEGRAM_BOT_TOKEN:
         raise RuntimeError("Не задан TELEGRAM_BOT_TOKEN в файле .env")
+    if not WEBAPP_URL:
+        raise RuntimeError("Не задан WEBAPP_URL в файле .env")
 
     await init_db()
     await seed_admin()
+    await cleanup_stale_exports()
 
     bot = Bot(
         token=TELEGRAM_BOT_TOKEN,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
+    try:
+        me = await bot.get_me()
+        config.BOT_USERNAME = (me.username or "").lstrip("@")
+    except Exception as e:
+        logger.warning("Could not fetch bot username via get_me(): %s", e)
+
     dp = Dispatcher()
     dp.include_router(bot_router)
 
     await setup_bot_ui(bot)
-    # P2-03: run catch-up before starting cron to prevent concurrent overlap at scheduled hour
-    await run_missed_jobs_on_startup(bot)
     scheduler = setup_scheduler(bot)
     scheduler.start()
 
     bg_tasks = BackgroundTaskManager()
-    web_app = create_web_app(bot, bg_tasks=bg_tasks)
+    web_app = create_web_app(bot, bg_tasks=bg_tasks, bot_username=config.BOT_USERNAME)
     uvicorn_cfg = uvicorn.Config(
         web_app,
         host=WEBAPP_HOST,
@@ -110,6 +119,8 @@ async def main() -> None:
 
     polling_task = asyncio.create_task(dp.start_polling(bot, handle_signals=False))
     server_task = asyncio.create_task(server.serve())
+    # ASYNC-01: run startup catch-up in background so Web App and polling start immediately
+    catchup_task = asyncio.create_task(run_missed_jobs_on_startup(bot))
 
     try:
         done, pending = await asyncio.wait(
@@ -122,10 +133,10 @@ async def main() -> None:
     finally:
         server.should_exit = True
         scheduler.shutdown(wait=False)
-        for task in (polling_task, server_task):
+        for task in (catchup_task, polling_task, server_task):
             if not task.done():
                 task.cancel()
-        await asyncio.gather(polling_task, server_task, return_exceptions=True)
+        await asyncio.gather(catchup_task, polling_task, server_task, return_exceptions=True)
         await bg_tasks.wait_all(timeout=10.0)
         await bot.session.close()
 

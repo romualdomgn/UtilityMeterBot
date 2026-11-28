@@ -34,7 +34,6 @@ from services.calculations import (
     calculate_billing,
     get_month_base_info,
     get_prev_value,
-    sanitize_billing_for_tenant,
 )
 from services.notifications import dispatch_notification, notify_tenant_removed
 from webapp.auth import WebAppUser, get_current_user
@@ -113,7 +112,7 @@ def _build_canonical_meter_devices(enabled_meters: list[str], devices_map: dict)
 
 
 @router.get("/api/me")
-async def api_me(user: WebAppUser = Depends(get_current_user)):
+async def api_me(request: Request = None, user: WebAppUser = Depends(get_current_user)):
     apts = await get_accessible_apartments(user.telegram_id)
     tenant_apt_ids = await crud.get_apartment_ids_with_tenants() if user.role != "tenant" else set()
     serialized = []
@@ -126,6 +125,21 @@ async def api_me(user: WebAppUser = Depends(get_current_user)):
                 has_overdue_meters=overdue,
             )
         )
+
+    tz_offset = config.DEFAULT_TIMEZONE_OFFSET
+    notif_hour = config.DEFAULT_NOTIFICATION_HOUR
+    notif_minute = config.DEFAULT_NOTIFICATION_MINUTE
+    target_fam_id = user.family_id or (apts[0].family_id if apts else None)
+    if target_fam_id:
+        fam = await crud.get_family(target_fam_id)
+        if fam is not None:
+            tz_offset = int(getattr(fam, "timezone_offset", tz_offset))
+            notif_hour = int(getattr(fam, "notification_hour", notif_hour))
+            notif_minute = int(getattr(fam, "notification_minute", notif_minute))
+
+    state_bot_user = getattr(getattr(getattr(request, "app", None), "state", None), "bot_username", None)
+    bot_username = (state_bot_user or config.BOT_USERNAME or "").lstrip("@")
+
     return {
         "user": {
             "telegram_id": user.telegram_id,
@@ -137,6 +151,10 @@ async def api_me(user: WebAppUser = Depends(get_current_user)):
         "app_info": {
             "repository": config.REPOSITORY,
             "tg_username": config.TG_USERNAME,
+            "bot_username": bot_username,
+            "timezone_offset": tz_offset,
+            "notification_hour": notif_hour,
+            "notification_minute": notif_minute,
         },
     }
 
@@ -226,6 +244,13 @@ async def api_apartment_detail(apt_id: int, user: WebAppUser = Depends(get_curre
     readings_count = await crud.get_readings_count(apt_id)
     devices_map = await crud.get_meter_devices(apt_id)
     meter_devices = _build_canonical_meter_devices(enabled_meters, devices_map)
+    fam = await crud.get_family(apt.family_id)
+    notification_settings = {
+        "family_id": apt.family_id,
+        "timezone_offset": int(getattr(fam, "timezone_offset", config.DEFAULT_TIMEZONE_OFFSET)) if fam else config.DEFAULT_TIMEZONE_OFFSET,
+        "notification_hour": int(getattr(fam, "notification_hour", config.DEFAULT_NOTIFICATION_HOUR)) if fam else config.DEFAULT_NOTIFICATION_HOUR,
+        "notification_minute": int(getattr(fam, "notification_minute", config.DEFAULT_NOTIFICATION_MINUTE)) if fam else config.DEFAULT_NOTIFICATION_MINUTE,
+    }
 
     return {
         "apartment": serialize_apartment(apt, has_linked_tenants=bool(tenants), has_overdue_meters=overdue),
@@ -237,6 +262,7 @@ async def api_apartment_detail(apt_id: int, user: WebAppUser = Depends(get_curre
         "tenants": tenants,
         "readings_count": readings_count,
         "meter_devices": meter_devices,
+        "notification_settings": notification_settings,
     }
 
 
@@ -264,6 +290,8 @@ async def api_create_apartment(body: ApartmentCreateBody, user: WebAppUser = Dep
                 raise HTTPException(404, "Указанная семья не найдена")
         else:
             fams = await crud.get_all_families()
+            if len(fams) > 1:
+                raise HTTPException(400, "Выберите семью для нового объекта")
             family_id = fams[0].id if fams else (await crud.create_family("Основная семья")).id
     else:
         family_id = user.family_id

@@ -17,6 +17,7 @@ from services.notifications import build_webapp_url, forward_meter_photo_file, w
 
 logger = logging.getLogger(__name__)
 router = Router()
+router.message.filter(F.chat.type == "private")
 
 ROLE_TITLES = {
     "admin": "Администратор",

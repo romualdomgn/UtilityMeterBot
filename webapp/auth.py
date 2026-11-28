@@ -36,7 +36,7 @@ def validate_init_data(init_data: str) -> dict:
     secret = hmac.new(b"WebAppData", config.TELEGRAM_BOT_TOKEN.encode(), hashlib.sha256).digest()
     expected = hmac.new(secret, check_string.encode(), hashlib.sha256).hexdigest()
 
-    if not hmac.compare_digest(expected, received_hash):
+    if not hmac.compare_digest(expected.encode("utf-8"), received_hash.encode("utf-8", "ignore")):
         raise HTTPException(status_code=401, detail="Invalid initData signature")
 
     try:

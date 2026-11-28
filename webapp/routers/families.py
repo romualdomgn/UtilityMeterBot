@@ -10,7 +10,14 @@ from database.models import format_property_short, resolve_family_name, resolve_
 from services.access import is_admin, user_can_manage_family
 from services.notifications import dispatch_notification, notify_admin_new_family_created
 from webapp.auth import WebAppUser, get_current_user
-from webapp.schemas import FamilyBody, FamilyInviteBody, FamilyOwnerBody, FamilyOwnerUpdateBody, require_role
+from webapp.schemas import (
+    FamilyBody,
+    FamilyInviteBody,
+    FamilyOwnerBody,
+    FamilyOwnerUpdateBody,
+    NotificationSettingsBody,
+    require_role,
+)
 
 router = APIRouter()
 
@@ -34,6 +41,9 @@ async def api_families(user: WebAppUser = Depends(get_current_user)):
             "id": f.id,
             "name": resolve_family_name(f, user.role),
             "apartments_count": len(apts),
+            "timezone_offset": int(getattr(f, "timezone_offset", config.DEFAULT_TIMEZONE_OFFSET)),
+            "notification_hour": int(getattr(f, "notification_hour", config.DEFAULT_NOTIFICATION_HOUR)),
+            "notification_minute": int(getattr(f, "notification_minute", config.DEFAULT_NOTIFICATION_MINUTE)),
             "owners": [
                 {
                     "telegram_id": o.telegram_id,
@@ -86,12 +96,13 @@ async def api_create_family(body: FamilyBody, user: WebAppUser = Depends(get_cur
     return {"ok": True, "id": fam.id}
 
 
-def build_new_owner_invite_text(owner_name: str) -> str:
+def build_new_owner_invite_text(owner_name: str, bot_username: str | None = None) -> str:
+    handle = (bot_username or config.BOT_USERNAME or "TG_Utility_Meter_bot").lstrip("@")
     return (
         f"Привет {owner_name}, приглашаю присоединиться к боту для управления недвижимостью "
         f"(передавать показания счётчиков, следить за сроками поверки, отслеживать договоры найма, "
         f"нанимателей и даты платежей, а так же многое другое). "
-        f"Ссылка на Телеграм бот - @TG_Utility_Meter_bot"
+        f"Ссылка на Телеграм бот - @{handle}"
     )
 
 
@@ -140,11 +151,14 @@ async def api_invite_family(
         name=f"notify_admin_new_family_{fam.id}",
     )
 
+    bot_username = getattr(getattr(getattr(request, "app", None), "state", None), "bot_username", None)
+    resolved_bot_username = (bot_username or config.BOT_USERNAME or "TG_Utility_Meter_bot").lstrip("@")
     return {
         "ok": True,
         "family_name": fam.name,
         "owner_name": new_owner.name or owner_name,
-        "invite_text": build_new_owner_invite_text(new_owner.name or owner_name),
+        "bot_username": resolved_bot_username,
+        "invite_text": build_new_owner_invite_text(new_owner.name or owner_name, resolved_bot_username),
     }
 
 
@@ -164,6 +178,39 @@ async def api_rename_family(
     except LookupError as e:
         raise HTTPException(404, str(e))
     return {"ok": True}
+
+
+@router.put("/api/families/{family_id}/notifications")
+async def api_update_family_notifications(
+    family_id: int,
+    body: NotificationSettingsBody,
+    user: WebAppUser = Depends(get_current_user),
+):
+    if not await user_can_manage_family(user.telegram_id, family_id):
+        raise HTTPException(403, "Нет доступа")
+    try:
+        fam = await operations.update_family_notifications_atomic(
+            family_id=family_id,
+            timezone_offset=body.timezone_offset,
+            notification_hour=body.notification_hour,
+            notification_minute=body.notification_minute,
+            actor_tg_id=user.telegram_id,
+        )
+    except PermissionError as e:
+        raise HTTPException(403, str(e))
+    except LookupError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {
+        "ok": True,
+        "notification_settings": {
+            "family_id": fam.id,
+            "timezone_offset": fam.timezone_offset,
+            "notification_hour": fam.notification_hour,
+            "notification_minute": fam.notification_minute,
+        },
+    }
 
 
 @router.delete("/api/families/{family_id}")
@@ -255,6 +302,8 @@ async def api_delete_family_owner(
         await operations.delete_family_owner_atomic(family_id, owner_tg_id, user.telegram_id)
     except PermissionError as e:
         raise HTTPException(403, str(e))
+    except operations.ConflictError as e:
+        raise HTTPException(409, str(e))
     except LookupError as e:
         raise HTTPException(404, str(e))
-    return {"ok": True}
+    return {"ok": True, "self_deleted": owner_tg_id == user.telegram_id}

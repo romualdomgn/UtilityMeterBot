@@ -17,7 +17,7 @@ const state = {
   tabRenderSeq: 0,
   reorderMode: false,
   modalBusy: false,
-  appInfo: { repository: "", tg_username: "" },
+  appInfo: { repository: "", tg_username: "", bot_username: "", timezone_offset: 5, notification_hour: 15, notification_minute: 0 },
 };
 
 const ROLE_RU = { admin: "Администратор", landlord: "Владелец", tenant: "Наниматель", revoked: "Отозван" };
@@ -200,6 +200,59 @@ function attachIntMask(input) {
       }
     }
   });
+}
+
+const TIMEZONE_OPTIONS = [
+  { offset: -12, label: "Остров Бейкер (UTC-12)" },
+  { offset: -11, label: "Паго-Паго (UTC-11)" },
+  { offset: -10, label: "Гонолулу (UTC-10)" },
+  { offset: -9, label: "Анкоридж (UTC-9)" },
+  { offset: -8, label: "Лос-Анджелес (UTC-8)" },
+  { offset: -7, label: "Денвер (UTC-7)" },
+  { offset: -6, label: "Мехико (UTC-6)" },
+  { offset: -5, label: "Нью-Йорк (UTC-5)" },
+  { offset: -4, label: "Сантьяго (UTC-4)" },
+  { offset: -3, label: "Буэнос-Айрес (UTC-3)" },
+  { offset: -2, label: "Южная Георгия (UTC-2)" },
+  { offset: -1, label: "Прая (UTC-1)" },
+  { offset: 0, label: "Лондон (UTC+0)" },
+  { offset: 1, label: "Берлин (UTC+1)" },
+  { offset: 2, label: "Калининград (UTC+2)" },
+  { offset: 3, label: "Москва (UTC+3)" },
+  { offset: 4, label: "Самара (UTC+4)" },
+  { offset: 5, label: "Магнитогорск (UTC+5)" },
+  { offset: 6, label: "Омск (UTC+6)" },
+  { offset: 7, label: "Новосибирск (UTC+7)" },
+  { offset: 8, label: "Иркутск (UTC+8)" },
+  { offset: 9, label: "Якутск (UTC+9)" },
+  { offset: 10, label: "Владивосток (UTC+10)" },
+  { offset: 11, label: "Магадан (UTC+11)" },
+  { offset: 12, label: "Петропавловск-Камчатский (UTC+12)" },
+  { offset: 13, label: "Нукуалофа (UTC+13)" },
+  { offset: 14, label: "Киритимати (UTC+14)" },
+];
+
+function getActiveNotificationSchedule() {
+  const ns = state.aptDetail?.notification_settings;
+  const tz = Number.isInteger(ns?.timezone_offset)
+    ? ns.timezone_offset
+    : Number.isInteger(state.appInfo?.timezone_offset) ? state.appInfo.timezone_offset : 5;
+  const hour = Number.isInteger(ns?.notification_hour)
+    ? ns.notification_hour
+    : Number.isInteger(state.appInfo?.notification_hour) ? state.appInfo.notification_hour : 15;
+  const minute = Number.isInteger(ns?.notification_minute)
+    ? ns.notification_minute
+    : Number.isInteger(state.appInfo?.notification_minute) ? state.appInfo.notification_minute : 0;
+  const tzSign = tz >= 0 ? "+" : "";
+  const timeStr = `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+  const tzStr = `UTC${tzSign}${tz}`;
+  return { tz, hour, minute, timeStr, tzStr, fullStr: `${timeStr} (${tzStr})` };
+}
+
+function roundCostHalfUp(units, rate) {
+  // BUG-08: integer-scaled ROUND_HALF_UP matching Python Decimal.quantize(1, ROUND_HALF_UP)
+  const scaledRate = Math.round(Number(rate) * 10000);
+  return Math.floor((Math.max(0, Number(units)) * scaledRate + 5000) / 10000);
 }
 
 function hasContract(apt) {
@@ -1296,7 +1349,7 @@ function renderSubmit(root) {
         if (tf === null || tf === undefined) {
           missingTariff = true;
         } else {
-          monthTotalCost += Math.round(monthDiff * tf);
+          monthTotalCost += roundCostHalfUp(monthDiff, tf);
         }
       }
     }
@@ -1308,7 +1361,7 @@ function renderSubmit(root) {
       const sewVol = isIrrAfterCold && hasIrrInMonth
         ? Math.max(0, monthColdSum - monthIrrDiff) + monthHotSum
         : (monthColdSum + monthHotSum);
-      sewCost = Math.round(sewVol * sewRate);
+      sewCost = roundCostHalfUp(sewVol, sewRate);
       monthTotalCost += sewCost;
       monthParts.push(`Водоотведение: <b>${fmtNum(sewVol)} м³</b>`);
     }
@@ -1517,16 +1570,23 @@ async function renderHistory(root, renderSeq = state.tabRenderSeq) {
   const billParts = [];
   if (isTenantHist) {
     if (Object.keys(data.billing.meters).some(k => k === "cold_water" || k === "hot_water")) {
-      billParts.push(`вода <b>${fmtNum(data.billing.water_consumption_total)} м³</b>`);
+      billParts.push(`вода <b>${fmtNum(data.billing.water_consumption_total)} м³</b> (${fmtNum(data.billing.water_total || 0)} ₽)`);
+    }
+    if (data.billing.sewerage) {
+      billParts.push(`водоотведение <b>${fmtNum(data.billing.sewerage_consumption_total || 0)} м³</b> (${fmtNum(data.billing.sewerage_total || 0)} ₽)`);
     }
     if (Object.keys(data.billing.meters).includes("irrigation")) {
-      billParts.push(`полив <b>${fmtNum(data.billing.irrigation_consumption_total || 0)} м³</b>`);
+      const irrCostPart = data.billing.irrigation_mode !== "after_cold" ? ` (${fmtNum(data.billing.irrigation_total || 0)} ₽)` : "";
+      billParts.push(`полив <b>${fmtNum(data.billing.irrigation_consumption_total || 0)} м³</b>${irrCostPart}`);
     }
     if (Object.keys(data.billing.meters).some(k => ["t", "t1", "t2", "t3"].includes(k))) {
-      billParts.push(`электричество <b>${fmtNum(data.billing.electricity_consumption_total)} кВт·ч</b>`);
+      billParts.push(`электричество <b>${fmtNum(data.billing.electricity_consumption_total)} кВт·ч</b> (${fmtNum(data.billing.electricity_total || 0)} ₽)`);
     }
     if (Object.keys(data.billing.meters).includes("gas")) {
-      billParts.push(`газ <b>${fmtNum(data.billing.gas_consumption_total)} м³</b>`);
+      billParts.push(`газ <b>${fmtNum(data.billing.gas_consumption_total)} м³</b> (${fmtNum(data.billing.gas_total || 0)} ₽)`);
+    }
+    if (data.billing.grand_total !== undefined) {
+      billParts.push(`всего <b>${fmtNum(data.billing.grand_total)} ₽</b>`);
     }
   } else {
     if (data.billing.water_total || Object.keys(data.billing.meters).some(k => k === "cold_water" || k === "hot_water")) {
@@ -1650,7 +1710,7 @@ function renderPhoto(root) {
     <div class="card">
       <h2>📷 Фото счётчиков — ${esc(propShort(apt))}</h2>
       <p class="small muted">${recipientHint}</p>
-      <div class="field mt-8"><label>Выберите или сделайте фото (JPEG, PNG, WebP, GIF до 15 МБ)</label><input type="file" id="photo-file" accept="image/jpeg,image/png,image/webp,image/gif" /></div>
+      <div class="field mt-8"><label>Выберите или сделайте фото (JPEG, PNG, WebP, GIF до 10 МБ)</label><input type="file" id="photo-file" accept="image/jpeg,image/png,image/webp,image/gif" /></div>
       ${resources.length ? `
         <div class="field" id="photo-resources-field">
           <label>Что на фото? (нажмите, чтобы добавить в описание)</label>
@@ -1807,7 +1867,7 @@ async function openMetersModal(aptId) {
     <div style="margin-bottom:12px">
       <button type="button" class="btn btn-secondary" id="btn-open-replace-meter">🔄 Замена счётчика</button>
     </div>
-    <p class="small muted">Уведомления о поверке приходят владельцу объекта в 15:00 по локальному времени.</p>
+    <p class="small muted">Уведомления о поверке приходят владельцу объекта в ${esc(getActiveNotificationSchedule().fullStr)}.</p>
     <div class="mt-8">${cardsHtml}</div>
   `;
 
@@ -2077,6 +2137,102 @@ function openReplaceMeterModal(aptId) {
     wrap.innerHTML = renderValueFields(e.target.value);
     wireReplaceInputs();
   });
+}
+
+function openNotificationSettingsModal(aptId) {
+  const apt = state.aptDetail?.apartment;
+  if (!apt || apt.id !== aptId) return;
+  const ns = state.aptDetail?.notification_settings || {};
+  const famId = ns.family_id || apt.family_id;
+  if (!famId) {
+    showToast("Семья для объекта не определена", "error");
+    return;
+  }
+
+  const initTz = Number.isInteger(ns.timezone_offset) ? ns.timezone_offset : 5;
+  const initHour = Number.isInteger(ns.notification_hour) ? ns.notification_hour : 15;
+  const initMin = Number.isInteger(ns.notification_minute) ? ns.notification_minute : 0;
+  const initTimeStr = `${String(initHour).padStart(2, "0")}:${String(initMin).padStart(2, "0")}`;
+
+  const timeOptions = [];
+  for (let h = 0; h < 24; h++) {
+    for (const m of [0, 30]) {
+      const val = `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+      timeOptions.push(val);
+    }
+  }
+  if (!timeOptions.includes(initTimeStr)) {
+    timeOptions.push(initTimeStr);
+    timeOptions.sort();
+  }
+
+  const tzOptionsHtml = TIMEZONE_OPTIONS.map(t =>
+    `<option value="${t.offset}" ${t.offset === initTz ? "selected" : ""}>${esc(t.label)}</option>`
+  ).join("");
+  const timeOptionsHtml = timeOptions.map(tm =>
+    `<option value="${tm}" ${tm === initTimeStr ? "selected" : ""}>${tm}</option>`
+  ).join("");
+
+  const bodyHtml = `
+    <p class="small muted">Выберите часовой пояс и время, в которое будут приходить ежедневные напоминания для вашей семьи (подача показаний, поверка счётчиков, сроки договоров и оплата найма).</p>
+    <div class="field mt-8">
+      <label for="notif-tz">🌍 Часовой пояс</label>
+      <select id="notif-tz" class="wheel-select">${tzOptionsHtml}</select>
+    </div>
+    <div class="field" style="margin-bottom:0">
+      <label for="notif-time">⏰ Время уведомлений</label>
+      <select id="notif-time" class="wheel-select">${timeOptionsHtml}</select>
+    </div>
+  `;
+
+  const readSnap = () => JSON.stringify({
+    tz: String(document.getElementById("notif-tz")?.value ?? ""),
+    tm: String(document.getElementById("notif-time")?.value ?? ""),
+  });
+
+  openModal("🔔 Настройка уведомлений", bodyHtml, [
+    {
+      id: "modal-save-notifications",
+      label: "💾 Сохранить",
+      disabled: true,
+      onClick: async () => {
+        const tzVal = Number(document.getElementById("notif-tz")?.value);
+        const tmVal = String(document.getElementById("notif-time")?.value || "15:00");
+        const [hh, mm] = tmVal.split(":").map(Number);
+        try {
+          const res = await api(`/api/families/${famId}/notifications`, {
+            method: "PUT",
+            body: {
+              timezone_offset: tzVal,
+              notification_hour: hh,
+              notification_minute: mm,
+            },
+          });
+          if (res.notification_settings) {
+            state.aptDetail.notification_settings = res.notification_settings;
+            state.appInfo.timezone_offset = res.notification_settings.timezone_offset;
+            state.appInfo.notification_hour = res.notification_settings.notification_hour;
+            state.appInfo.notification_minute = res.notification_settings.notification_minute;
+          }
+          showToast("✅ Настройки уведомлений сохранены");
+          await loadApartmentDetail(aptId);
+          await renderTab();
+        } catch (err) {
+          showToast("❌ " + err.message, "error");
+          return false;
+        }
+      },
+    },
+    { label: "Отмена", cls: "btn-secondary" },
+  ]);
+
+  const initialSnap = readSnap();
+  const saveBtn = document.getElementById("modal-save-notifications");
+  const updateDirty = () => {
+    if (saveBtn) saveBtn.disabled = readSnap() === initialSnap;
+  };
+  document.getElementById("notif-tz")?.addEventListener("change", updateDirty);
+  document.getElementById("notif-time")?.addEventListener("change", updateDirty);
 }
 
 function openPropertySettingsModal(aptId) {
@@ -2364,6 +2520,7 @@ function openTariffsModal(aptId) {
       <button type="button" class="btn btn-secondary" id="btn-tariff-hist">📋 История тарифов</button>
     </div>
     <div class="grid-2">${fields.join("") || '<p class="small muted">Нет подключённых счётчиков с отдельным тарифом.</p>'}</div>
+    <div id="tariff-clear-err" class="inline-error mt-8 hidden"></div>
   `;
 
   const readSnap = () => {
@@ -2418,8 +2575,28 @@ function openTariffsModal(aptId) {
 
   const initialSnap = readSnap();
   const saveBtn = document.getElementById("modal-save-tariffs");
+  const tariffErrEl = document.getElementById("tariff-clear-err");
   const updateDirty = () => {
-    if (saveBtn) saveBtn.disabled = readSnap() === initialSnap;
+    let clearedLabel = null;
+    for (const m of METER_META) {
+      const el = document.getElementById(`t-${m.id}`);
+      if (!el) continue;
+      const hadSaved = tariffs[m.id] !== null && tariffs[m.id] !== undefined && String(tariffs[m.id]).trim() !== "";
+      if (hadSaved && el.value.trim() === "") {
+        clearedLabel = m.plain;
+        break;
+      }
+    }
+    if (tariffErrEl) {
+      if (clearedLabel) {
+        tariffErrEl.textContent = `Тариф для «${clearedLabel}» уже задан и не может быть очищен — укажите значение.`;
+        tariffErrEl.classList.remove("hidden");
+      } else {
+        tariffErrEl.textContent = "";
+        tariffErrEl.classList.add("hidden");
+      }
+    }
+    if (saveBtn) saveBtn.disabled = Boolean(clearedLabel) || readSnap() === initialSnap;
   };
   ["t-sewerage", ...METER_META.map(m => `t-${m.id}`)].forEach(id => {
     document.getElementById(id)?.addEventListener("input", updateDirty);
@@ -2614,11 +2791,31 @@ function wireMeterSelector(prefix, initialMode, onChange, initialIrrMode = "para
   };
 }
 
-function openCreatePropertyModal() {
+async function openCreatePropertyModal() {
   let chosenType = "apartment";
   const initMeters = DEFAULT_NEW_METERS.slice();
+  let adminFamilies = [];
+  if (state.user?.role === "admin") {
+    try {
+      const fRes = await api("/api/families");
+      adminFamilies = Array.isArray(fRes.families) ? fRes.families : [];
+    } catch (_) {
+      adminFamilies = [];
+    }
+  }
+  const defaultFamId = state.aptDetail?.apartment?.family_id || adminFamilies[0]?.id || null;
+  const familyPickerHtml = adminFamilies.length > 1
+    ? `
+      <div class="field">
+        <label for="new-apt-family">👨‍👩‍👧‍👦 Семья</label>
+        <select id="new-apt-family">
+          ${adminFamilies.map(f => `<option value="${f.id}" ${f.id === defaultFamId ? "selected" : ""}>${esc(f.name)}</option>`).join("")}
+        </select>
+      </div>`
+    : "";
 
   openModal("➕ Новый объект недвижимости", `
+    ${familyPickerHtml}
     <div class="field">
       <label>Тип недвижимости</label>
       <div class="type-picker" id="new-type-picker">
@@ -2644,15 +2841,22 @@ function openCreatePropertyModal() {
         if (!number) { showToast("Укажите номер или название объекта", "error"); return false; }
         const enabledMeters = meterSelector.getEnabledMeters();
         if (!enabledMeters.length) { showToast("Выберите хотя бы один счётчик", "error"); return false; }
+        const payload = {
+          number,
+          property_type: chosenType,
+          enabled_meters: enabledMeters,
+          irrigation_mode: meterSelector.getIrrigationMode(),
+        };
+        const famSel = document.getElementById("new-apt-family");
+        if (famSel && famSel.value) {
+          payload.family_id = Number(famSel.value);
+        } else if (adminFamilies.length === 1) {
+          payload.family_id = adminFamilies[0].id;
+        }
         try {
           const res = await api("/api/apartments", {
             method: "POST",
-            body: {
-              number,
-              property_type: chosenType,
-              enabled_meters: enabledMeters,
-              irrigation_mode: meterSelector.getIrrigationMode(),
-            },
+            body: payload,
           });
           state.selectedAptId = res.apartment.id;
           showToast(`✅ Создано: ${propTitle(res.apartment)}`);
@@ -3044,6 +3248,10 @@ function renderApartments(root) {
             <span>📅 Дни подачи показаний</span>
             <span class="settings-menu-arrow">›</span>
           </button>
+          <button type="button" class="btn btn-secondary settings-menu-btn" id="btn-open-notifications">
+            <span>🔔 Настройка уведомлений</span>
+            <span class="settings-menu-arrow">›</span>
+          </button>
           <button type="button" class="btn btn-secondary settings-menu-btn" id="btn-open-property-settings">
             <span>🏠 Настройки объекта недвижимости</span>
             <span class="settings-menu-arrow">›</span>
@@ -3064,7 +3272,8 @@ function renderApartments(root) {
             </div>
           `).join("")}
         </div>
-        <button class="btn" id="btn-save-initial" disabled>💾 Сохранить начальные показания</button>`;
+        <div id="initial-clear-err" class="inline-error mt-8 hidden"></div>
+        <button class="btn mt-8" id="btn-save-initial" disabled>💾 Сохранить начальные показания</button>`;
     } else {
       const initialRented = isPropertyRented(apt) || tenants.length > 0;
       const initialHasTenantSection = Boolean(apt.has_tenant || tenants.length > 0);
@@ -3123,7 +3332,7 @@ function renderApartments(root) {
                 <select id="c-pay-after-days" class="wheel-select">
                   ${Array.from({ length: 20 }, (_, i) => i + 1).map(d => `<option value="${d}" ${(apt.rent_reminder_days_after || 1) === d ? "selected" : ""}>${fmtDaysRu(d)}</option>`).join("")}
                 </select>
-                <div class="small muted mt-8">Уведомление придёт нанимателю и владельцу объекта в 15:00.</div>
+                <div class="small muted mt-8">Уведомление придёт нанимателю и владельцу объекта в ${esc(getActiveNotificationSchedule().fullStr)}.</div>
               </div>
             </div>
             <div class="grid-2 mt-8">
@@ -3207,6 +3416,7 @@ function renderApartments(root) {
     });
     document.getElementById("btn-meters-manage")?.addEventListener("click", () => openMetersModal(apt.id));
     document.getElementById("btn-open-days")?.addEventListener("click", () => openSubmissionDaysModal(apt.id));
+    document.getElementById("btn-open-notifications")?.addEventListener("click", () => openNotificationSettingsModal(apt.id));
     document.getElementById("btn-open-tariffs")?.addEventListener("click", () => openTariffsModal(apt.id));
 
     document.getElementById("btn-delete-property")?.addEventListener("click", () => {
@@ -3264,13 +3474,30 @@ function renderApartments(root) {
       return JSON.stringify(snap);
     };
     const initialSnap = getInitialSnapshot();
+    const initErrEl = document.getElementById("initial-clear-err");
     const updateInitialDirty = () => {
       let allValid = true;
+      let clearedLabel = null;
       for (const m of METER_META) {
         const el = document.getElementById(`i-${m.id}`);
         if (!el) continue;
         const p = parseIntSpaces(el.value);
+        const hadSaved = initR[m.id] !== null && initR[m.id] !== undefined;
+        if (hadSaved && p.empty) {
+          allValid = false;
+          clearedLabel = m.plain;
+          break;
+        }
         if (!p.empty && !p.ok) { allValid = false; break; }
+      }
+      if (initErrEl) {
+        if (clearedLabel) {
+          initErrEl.textContent = `Начальное показание для «${clearedLabel}» уже задано и не может быть очищено — укажите число.`;
+          initErrEl.classList.remove("hidden");
+        } else {
+          initErrEl.textContent = "";
+          initErrEl.classList.add("hidden");
+        }
       }
       saveInitialBtn.disabled = !allValid || getInitialSnapshot() === initialSnap;
     };
@@ -3299,7 +3526,10 @@ function renderApartments(root) {
         if (!el) continue;
         const parsed = parseIntSpaces(el.value);
         if (parsed.empty) {
-          body[m.id] = null;
+          if (initR[m.id] !== null && initR[m.id] !== undefined) {
+            return showToast(`Начальное показание для «${m.plain}» нельзя очистить — укажите число`, "error");
+          }
+          continue;
         } else if (!parsed.ok) {
           return showToast(`Некорректное начальное показание для ${m.plain}: ${parsed.error}`, "error");
         } else {
@@ -3774,9 +4004,10 @@ async function copyTextToClipboard(text) {
   return ok;
 }
 
-function openInviteMessageModal(inviteText) {
-  const botHandle = "@TG_Utility_Meter_bot";
-  const botUrl = "https://t.me/TG_Utility_Meter_bot";
+function openInviteMessageModal(inviteText, botUsername = "") {
+  const cleanUser = String(botUsername || state.appInfo?.bot_username || "TG_Utility_Meter_bot").replace(/^@+/, "");
+  const botHandle = `@${cleanUser}`;
+  const botUrl = `https://t.me/${cleanUser}`;
   const escaped = esc(inviteText);
   const clickableHtml = escaped.replace(
     botHandle,
@@ -3843,7 +4074,7 @@ function openInviteFamilyModal(onSuccess = null) {
           showToast("✅ Новая семья и владелец созданы");
           if (onSuccess) await onSuccess();
           setTimeout(() => {
-            openInviteMessageModal(res.invite_text);
+            openInviteMessageModal(res.invite_text, res.bot_username);
           }, 0);
           return true;
         } catch (err) {
@@ -3924,7 +4155,7 @@ async function renderFamilies(root, renderSeq = state.tabRenderSeq) {
               <div class="row-nowrap">
                 ${(!o.is_admin || state.user.role === "admin") ? `
                   <button class="btn btn-secondary btn-sm edit-owner-btn" data-fid="${f.id}" data-oid="${o.telegram_id}" data-oname="${esc(o.name || "")}" title="Редактировать">✏️</button>
-                  <button class="btn btn-secondary btn-sm btn-del-icon del-owner-btn" data-fid="${f.id}" data-oid="${o.telegram_id}" data-oname="${esc(o.name || o.telegram_id)}" title="Удалить"><span class="del-x">❌</span></button>
+                  <button class="btn btn-secondary btn-sm btn-del-icon del-owner-btn" data-fid="${f.id}" data-oid="${o.telegram_id}" data-oname="${esc(o.name || o.telegram_id)}" data-fname="${esc(f.name)}" data-owners-count="${f.owners.filter(x => !x.is_admin).length}" title="Удалить"><span class="del-x">❌</span></button>
                 ` : ""}
               </div>
             </div>`).join("") : `<p class="small muted">Владельцев нет.</p>`}
@@ -4086,12 +4317,28 @@ async function renderFamilies(root, renderSeq = state.tabRenderSeq) {
 
   root.querySelectorAll(".del-owner-btn").forEach(btn => {
     btn.onclick = () => {
-      openModal("Удалить владельца?", `<p>Удалить владельца <b>${esc(btn.dataset.oname)}</b> (ID ${btn.dataset.oid})?</p>`, [
+      const targetOid = Number(btn.dataset.oid);
+      const isSelf = state.user && targetOid === state.user.telegram_id && state.user.role !== "admin";
+      const isLastOwner = Number(btn.dataset.ownersCount || "0") <= 1;
+      const modalTitle = isSelf ? "Удалить свой доступ?" : "Удалить владельца?";
+      const modalBody = isSelf
+        ? (isLastOwner
+            ? `<p>Вы — последний владелец в семье <b>«${esc(btn.dataset.fname || "")}»</b>.</p><p class="small muted">После удаления ваш доступ к боту и уведомлениям будет полностью прекращён.</p>`
+            : `<p>Удалить себя (<b>${esc(btn.dataset.oname)}</b>) из семьи <b>«${esc(btn.dataset.fname || "")}»</b>?</p><p class="small muted">Ваш доступ к боту будет прекращён.</p>`)
+        : `<p>Удалить владельца <b>${esc(btn.dataset.oname)}</b> (ID ${btn.dataset.oid})?</p>`;
+      const confirmLabel = isSelf ? "Удалить себя" : "Удалить";
+
+      openModal(modalTitle, modalBody, [
         {
-          label: "Удалить", cls: "btn-danger",
+          label: confirmLabel, cls: "btn-danger",
           onClick: async () => {
             try {
-              await api(`/api/families/${btn.dataset.fid}/owners/${btn.dataset.oid}`, { method: "DELETE" });
+              const res = await api(`/api/families/${btn.dataset.fid}/owners/${btn.dataset.oid}`, { method: "DELETE" });
+              if (res.self_deleted && state.user.role !== "admin") {
+                showToast("✅ Ваш профиль удалён");
+                await loadBootstrap(true);
+                return;
+              }
               showToast("✅ Владелец удалён");
               await renderFamilies(root, state.tabRenderSeq);
             } catch (err) { showToast("❌ " + err.message, "error"); return false; }
@@ -4214,7 +4461,10 @@ async function renderFamilies(root, renderSeq = state.tabRenderSeq) {
 }
 
 // ── About App & User Guide Modals (О приложении / Как пользоваться) ───
-const APP_GUIDE_TOPICS = [
+function getAppGuideTopics() {
+  const sched = getActiveNotificationSchedule();
+  const notifAt = esc(sched.fullStr);
+  return [
   {
     id: "dashboard",
     title: "📊 Обзор и расчёт начислений",
@@ -4252,7 +4502,8 @@ const APP_GUIDE_TOPICS = [
           <li><b>🏠 Настройки объекта недвижимости:</b> смена типа недвижимости и адреса/номера.</li>
           <li><b>🚰 Имеющиеся счётчики:</b> выбор подключённых счётчиков воды, газа, полива и режима электричества (один тариф Т или Т1/Т2/Т3).</li>
           <li><b>📏 Начальные показания:</b> базовые значения счётчиков, от которых ведётся первый расчёт.</li>
-          <li><b>📅 Дни подачи показаний:</b> числа месяца (1–31), когда бот в 15:00 (UTC+5) напомнит владельцам и нанимателям о необходимости зафиксировать показания.<div class="incomplete-banner"><b>¡ Важно !</b> Показания не передаются в управляющую компанию или в компанию-поставщик энергетических ресурсов! Передаваемое значение несёт исключительно информативную смысловую нагрузку! Обязанность по передаче показаний в управляющую компанию или в компанию-поставщик энергетических ресурсов лежит на Владельце или Нанимателе!</div></li>
+          <li><b>📅 Дни подачи показаний:</b> числа месяца (1–31), когда бот в ${notifAt} напомнит владельцам и нанимателям о необходимости зафиксировать показания.<div class="incomplete-banner"><b>¡ Важно !</b> Показания не передаются в управляющую компанию или в компанию-поставщик энергетических ресурсов! Передаваемое значение несёт исключительно информативную смысловую нагрузку! Обязанность по передаче показаний в управляющую компанию или в компанию-поставщик энергетических ресурсов лежит на Владельце или Нанимателе!</div></li>
+          <li><b>🔔 Настройка уведомлений:</b> выбор часового пояса (с названием города) и удобного времени получения ежедневных напоминаний для семьи.</li>
           <li><b>💰 Тарифы:</b> действующие ставки с сохранением истории изменений для корректного перерасчёта прошлых месяцев.</li>
         </ul>
       </div>`,
@@ -4264,7 +4515,7 @@ const APP_GUIDE_TOPICS = [
       <div class="guide-text">
         <p>Откройте <b>«🌆 Недвижимость → ⚙️ Настройки → 🔧 Управление счётчиками»</b>:</p>
         <ul>
-          <li><b>Номера и поверка:</b> укажите серийный номер счётчика, дату следующей поверки и выберите сроки уведомлений. В 15:00 (UTC+5) бот пришлёт напоминание владельцам объекта.</li>
+          <li><b>Номера и поверка:</b> укажите серийный номер счётчика, дату следующей поверки и выберите сроки уведомлений. В ${notifAt} бот пришлёт напоминание владельцам объекта.</li>
           <li><b>🔄 Замена счётчика:</b> выберите заменяемый счётчик, введите конечное показание старого и начальное показание нового счётчика. Бот учтёт остаток по старому счётчику и продолжит расчёт по новому без потери расхода.</li>
         </ul>
       </div>`,
@@ -4277,8 +4528,8 @@ const APP_GUIDE_TOPICS = [
         <p>В разделе <b>«🌆 Недвижимость → 📋 Аренда»</b> отметьте чек-бокс <b>«Объект сдаётся в аренду»</b>, после чего станут доступны блоки:</p>
         <ul>
           <li><b>Наниматель проживает:</b> добавление и удаление нанимателей по Telegram ID (узнать ID можно в @userinfobot).</li>
-          <li><b>Договор найма и оплата:</b> можно указать номер договора, дату начала и окончания договора, а также день ежемесячного платежа и напоминания об оплате (нанимателю и владельцу в 15:00 UTC+5).</li>
-          <li><b>Уведомления и доступ:</b> за 7 дней и в день окончания договора в 15:00 (UTC+5) владельцу приходит напоминание; после окончания срока действия договора доступ нанимателя к боту автоматически закрывается. При удалении договора можно выбрать: оставить доступ нанимателю или удалить нанимателя с прекращением доступа к боту.</li>
+          <li><b>Договор найма и оплата:</b> можно указать номер договора, дату начала и окончания договора, а также день ежемесячного платежа и напоминания об оплате (нанимателю и владельцу в ${notifAt}).</li>
+          <li><b>Уведомления и доступ:</b> за 7 дней и в день окончания договора в ${notifAt} владельцу приходит напоминание; после окончания срока действия договора доступ нанимателя к боту автоматически закрывается. При удалении договора можно выбрать: оставить доступ нанимателю или удалить нанимателя с прекращением доступа к боту.</li>
         </ul>
       </div>`,
   },
@@ -4324,7 +4575,8 @@ const APP_GUIDE_TOPICS = [
         </ul>
       </div>`,
   },
-];
+  ];
+}
 
 function buildAboutAppHtml() {
   const repoRaw = String(state.appInfo?.repository || "").trim();
@@ -4360,7 +4612,7 @@ function openAboutAppModal() {
 }
 
 function openGuideTopicModal(topicId) {
-  const topic = APP_GUIDE_TOPICS.find(t => t.id === topicId);
+  const topic = getAppGuideTopics().find(t => t.id === topicId);
   if (!topic) return;
   openModal(topic.title, topic.html, [
     {
@@ -4380,7 +4632,7 @@ function openAppGuideModal() {
   const bodyHtml = `
     <p class="small muted">Выберите раздел, чтобы посмотреть инструкцию по работе с функцией:</p>
     <div class="settings-menu-stack">
-      ${APP_GUIDE_TOPICS.map(t => `
+      ${getAppGuideTopics().map(t => `
         <button type="button" class="btn btn-secondary settings-menu-btn guide-topic-btn" data-guide-id="${t.id}">
           <span>${esc(t.title)}</span>
           <span class="settings-menu-arrow">›</span>
