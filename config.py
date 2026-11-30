@@ -27,6 +27,21 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _clean_secret(raw: str | None) -> str:
+    """Strip whitespace and reject obvious placeholder values from .env."""
+    val = (raw or "").strip()
+    if not val:
+        return ""
+    low = val.lower()
+    if set(val) <= {"*", "x", "X", ".", "-"}:
+        return ""
+    if low in ("your_key_here", "your_api_key", "changeme", "none", "null", "sk-..."):
+        return ""
+    if low.startswith("your_") or low.endswith("_here"):
+        return ""
+    return val
+
+
 # ── Telegram & Web App ────────────────────────────────────────────────
 TELEGRAM_BOT_TOKEN: str = (
     os.getenv("TELEGRAM_BOT_TOKEN")
@@ -77,6 +92,17 @@ PHOTOS_DIR = DATA_DIR / "photos"
 BACKUP_RETENTION_DAYS: int = int(os.getenv("BACKUP_RETENTION_DAYS", "60"))
 PHOTO_RETENTION_DAYS: int = int(os.getenv("PHOTO_RETENTION_DAYS", "30"))
 MAX_PHOTO_BYTES: int = 10 * 1024 * 1024
+
+# ── AI Assistant (Google Gemini Flash-Lite) ──────────────────────────
+GEMINI_API_KEY: str = _clean_secret(os.getenv("GEMINI_API_KEY"))
+GEMINI_MODELS: str = (os.getenv("GEMINI_MODELS") or "auto_lite").strip() or "auto_lite"
+AI_TIMEOUT_SECONDS: int = max(5, min(60, int(os.getenv("AI_TIMEOUT_SECONDS", "20"))))
+AI_MODEL_CACHE_TTL_SECONDS: int = max(60, int(os.getenv("AI_MODEL_CACHE_TTL_SECONDS", "21600")))
+AI_DAILY_LIMIT_PER_USER: int = max(1, int(os.getenv("AI_DAILY_LIMIT_PER_USER", "30")))
+AI_COOLDOWN_PER_USER_SECONDS: float = max(0.0, float(os.getenv("AI_COOLDOWN_PER_USER_SECONDS", "3")))
+AI_KNOWLEDGE_DIR: Path = BASE_DIR / "ai_knowledge"
+AI_SOUL_FILE: Path = AI_KNOWLEDGE_DIR / "soul.md"
+AI_KNOWLEDGE_FILE: Path = AI_KNOWLEDGE_DIR / "knowledge_base.md"
 
 for _d in (DATA_DIR, BACKUP_DIR, EXPORT_DIR):
     _d.mkdir(parents=True, exist_ok=True)

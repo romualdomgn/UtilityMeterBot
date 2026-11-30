@@ -17,7 +17,8 @@ const state = {
   tabRenderSeq: 0,
   reorderMode: false,
   modalBusy: false,
-  appInfo: { repository: "", tg_username: "", bot_username: "", timezone_offset: 5, notification_hour: 15, notification_minute: 0 },
+  appInfo: { repository: "", tg_username: "", bot_username: "", timezone_offset: 5, notification_hour: 15, notification_minute: 0, ai_enabled: false },
+  aiHistory: [],
 };
 
 const ROLE_RU = { admin: "Администратор", landlord: "Владелец", tenant: "Наниматель", revoked: "Отозван" };
@@ -476,6 +477,10 @@ function wireTelegramLinks(container) {
 // ── Modal dialog (MEDIUM-13: double-click & busy-close protection) ────
 function openModal(title, bodyHtml, buttons, opts = {}) {
   state.modalBusy = false;
+  const modalCard = document.querySelector("#modal-overlay .modal-card");
+  if (modalCard) {
+    modalCard.className = opts.cardClass ? `modal-card ${opts.cardClass}` : "modal-card";
+  }
   document.getElementById("modal-title").textContent = title;
   const bodyEl = document.getElementById("modal-body");
   bodyEl.innerHTML = bodyHtml;
@@ -1000,6 +1005,7 @@ function renderDashboard(root) {
         ${canCreate ? `<button class="btn mt-8" id="go-create-apt">➕ Добавить объект</button>` : ""}
       </div>`;
     document.getElementById("go-create-apt")?.addEventListener("click", () => { state.activeTab = "apartments"; renderTab(); });
+    mountAiHelpButton(root, "dashboard");
     return;
   }
 
@@ -1116,6 +1122,7 @@ function renderDashboard(root) {
   document.getElementById("quick-water")?.addEventListener("click", () => { state.activeTab = "submit"; state.submitSubtab = "water"; renderTab(); });
   document.getElementById("quick-elec")?.addEventListener("click", () => { state.activeTab = "submit"; state.submitSubtab = "electricity"; renderTab(); });
   document.getElementById("quick-gas")?.addEventListener("click", () => { state.activeTab = "submit"; state.submitSubtab = "gas"; renderTab(); });
+  mountAiHelpButton(root, "dashboard");
 }
 
 async function doExport(format, aptId) {
@@ -1164,6 +1171,7 @@ function fmtPrevLabel(val, unit, tariff) {
 function renderSubmit(root) {
   if (!state.aptDetail) {
     root.innerHTML = `<div class="card center muted">Сначала выберите или добавьте объект недвижимости.</div>`;
+    mountAiHelpButton(root, "submit");
     return;
   }
   const { apartment: apt, prev_readings: prev, billing } = state.aptDetail;
@@ -1173,6 +1181,7 @@ function renderSubmit(root) {
   const groups = getEnabledGroups(apt);
   if (!groups.length) {
     root.innerHTML = `<div class="card center muted">Для этого объекта не выбрано ни одного счётчика.</div>`;
+    mountAiHelpButton(root, "submit");
     return;
   }
   if (!groups.includes(state.submitSubtab)) {
@@ -1402,6 +1411,7 @@ function renderSubmit(root) {
     if (!activeSubmissionId) activeSubmissionId = genSubmissionId();
     submitMeterGroup(boundAptId, boundGroup, activeGroup.meters, false, activeSubmissionId, false, null, setFormLocked);
   };
+  mountAiHelpButton(root, "submit");
 }
 
 async function submitMeterGroup(
@@ -1540,7 +1550,11 @@ async function submitMeterGroup(
 
 // ── History (История) ─────────────────────────────────────────────────
 async function renderHistory(root, renderSeq = state.tabRenderSeq) {
-  if (!state.selectedAptId) { root.innerHTML = `<div class="card center muted">Нет доступных объектов недвижимости.</div>`; return; }
+  if (!state.selectedAptId) {
+    root.innerHTML = `<div class="card center muted">Нет доступных объектов недвижимости.</div>`;
+    mountAiHelpButton(root, "history");
+    return;
+  }
   const aptId = state.selectedAptId;
   const seq = ++state.histReqSeq;
   const q = state.historyMonth ? `?year=${state.historyMonth.split("-")[0]}&month=${state.historyMonth.split("-")[1]}` : "";
@@ -1676,6 +1690,7 @@ async function renderHistory(root, renderSeq = state.tabRenderSeq) {
       });
     };
   });
+  mountAiHelpButton(root, "history");
 }
 
 // ── Photo (Фото — без сохранения на сервере, LOW-09 isUploading) ──────
@@ -1693,7 +1708,11 @@ function getPhotoResourceOptions(apt) {
 }
 
 function renderPhoto(root) {
-  if (!state.aptDetail) { root.innerHTML = `<div class="card center muted">Нет доступных объектов недвижимости.</div>`; return; }
+  if (!state.aptDetail) {
+    root.innerHTML = `<div class="card center muted">Нет доступных объектов недвижимости.</div>`;
+    mountAiHelpButton(root, "photo");
+    return;
+  }
   const apt = state.aptDetail.apartment;
   const boundAptId = apt.id;
   const isTenant = state.user.role === "tenant";
@@ -1807,6 +1826,7 @@ function renderPhoto(root) {
       updatePhotoUi();
     }
   };
+  mountAiHelpButton(root, "photo");
 }
 
 // ── Settings & Meters Management Modals ───────────────────────────────
@@ -3404,6 +3424,7 @@ function renderApartments(root) {
   });
 
   document.getElementById("btn-new-apt").onclick = openCreatePropertyModal;
+  mountAiHelpButton(root, "apartments");
 
   if (!apt) return;
 
@@ -4458,6 +4479,7 @@ async function renderFamilies(root, renderSeq = state.tabRenderSeq) {
       }
     };
   });
+  mountAiHelpButton(root, "families");
 }
 
 // ── About App & User Guide Modals (О приложении / Как пользоваться) ───
@@ -4575,6 +4597,20 @@ function getAppGuideTopics() {
         </ul>
       </div>`,
   },
+  {
+    id: "ai_assistant",
+    title: "🤖 AI-ассистент по приложению",
+    html: `
+      <div class="guide-text">
+        <p>Внизу каждого раздела приложения есть кнопка <b>«🤖 Спросить ИИ о работе приложения»</b> — встроенный помощник за несколько секунд отвечает на вопросы по работе с ботом:</p>
+        <ul>
+          <li>Нажмите кнопку, напишите вопрос и нажмите <b>«Спросить AI ассистента»</b> — можно задавать уточняющие вопросы в рамках текущего диалога.</li>
+          <li>Ассистент учитывает текущий экран и подсказывает пошаговые действия по показаниям, расчётам, тарифам, счётчикам, аренде, напоминаниям, фото и выгрузкам.</li>
+          <li>Кнопка <b>«Очистить»</b> сбрасывает историю переписки в окне помощника.</li>
+          <li>Помощник опирается только на базу знаний приложения и не имеет доступа к вашим личным показаниям, договорам или суммам.</li>
+        </ul>
+      </div>`,
+  },
   ];
 }
 
@@ -4654,6 +4690,162 @@ function openAppGuideModal() {
   });
 }
 
+// ── AI Assistant Modal & Section Button (Gemini Flash-Lite) ───────────
+const AI_SECTION_LABELS = {
+  dashboard: "📊 Обзор",
+  submit: "💧 Подать",
+  history: "📜 История",
+  photo: "📷 Фото",
+  apartments: "🌆 Недвижимость",
+  families: "👨‍👩‍👧‍👦 Люди",
+  admin: "🔧 Управление",
+};
+
+function formatAiAnswerHtml(rawText) {
+  let safe = esc(String(rawText || "").trim());
+  safe = safe.replace(/\*\*([^\n*]+?)\*\*/g, "<b>$1</b>");
+  safe = safe.replace(
+    /(^|[\s(])@([A-Za-z0-9_]{4,32})/g,
+    (_, pre, handle) => `${pre}<a href="https://t.me/${handle}" target="_blank" rel="noopener" class="tg-link" data-tg-link="https://t.me/${handle}">@${handle}</a>`
+  );
+  return safe.replace(/\n/g, "<br>");
+}
+
+function mountAiHelpButton(root, sectionId) {
+  if (!root || !state.appInfo?.ai_enabled) return;
+  root.querySelector(".ai-help-card")?.remove();
+  const card = document.createElement("div");
+  card.className = "card ai-help-card";
+  card.innerHTML = `<button type="button" class="btn btn-secondary ai-ask-trigger-btn" id="btn-ask-ai">🤖 Спросить ИИ о работе приложения</button>`;
+  root.appendChild(card);
+  card.querySelector("#btn-ask-ai")?.addEventListener("click", () => {
+    haptic("light");
+    openAiAssistantModal(sectionId || state.activeTab || "dashboard");
+  });
+}
+
+function openAiAssistantModal(sectionId = "dashboard") {
+  const secLabel = AI_SECTION_LABELS[sectionId] || "Приложение";
+  let aiBusy = false;
+
+  const renderLogHtml = (pendingQuestion = null) => {
+    const items = state.aiHistory.slice(-12);
+    if (!items.length && !pendingQuestion) {
+      return `
+        <div class="ai-empty-hint">
+          Задайте вопрос о работе приложения (раздел «${esc(secLabel)}» или любой другой) — ИИ ответит по базе знаний за несколько секунд.
+        </div>`;
+    }
+    const bubbles = items.map(m =>
+      m.role === "user"
+        ? `<div class="ai-msg ai-msg-user">${esc(m.text).replace(/\n/g, "<br>")}</div>`
+        : `<div class="ai-msg ai-msg-bot">${formatAiAnswerHtml(m.text)}</div>`
+    );
+    if (pendingQuestion) {
+      bubbles.push(`<div class="ai-msg ai-msg-user">${esc(pendingQuestion).replace(/\n/g, "<br>")}</div>`);
+      bubbles.push(`<div class="ai-msg ai-msg-bot ai-msg-loading">⏳ ИИ готовит ответ...</div>`);
+    }
+    return bubbles.join("");
+  };
+
+  const bodyHtml = `
+    <div id="ai-chat-log" class="ai-chat-log">${renderLogHtml()}</div>
+    <div class="ai-composer">
+      <textarea id="ai-question-input" class="ai-textarea" maxlength="500" placeholder="Например: как настроить напоминания или заменить счётчик?"></textarea>
+      <button type="button" class="btn ai-btn-compact" id="ai-send-btn" disabled>Спросить AI ассистента</button>
+    </div>
+  `;
+
+  openModal("Помощник по приложению", bodyHtml, [
+    {
+      id: "ai-clear-btn",
+      label: "Очистить",
+      cls: "btn-secondary ai-btn-compact",
+      disabled: !state.aiHistory.length,
+      onClick: () => {
+        if (aiBusy) return false;
+        state.aiHistory = [];
+        refreshLog();
+        return false;
+      },
+    },
+    { label: "Закрыть", cls: "btn-secondary ai-btn-compact" },
+  ], { cardClass: "ai-modal-card" });
+
+  const logEl = document.getElementById("ai-chat-log");
+  const inputEl = document.getElementById("ai-question-input");
+  const sendBtn = document.getElementById("ai-send-btn");
+  const clearBtn = document.getElementById("ai-clear-btn");
+
+  const syncControls = () => {
+    const hasText = Boolean((inputEl?.value || "").trim());
+    if (sendBtn) {
+      sendBtn.disabled = aiBusy || !hasText;
+      sendBtn.textContent = aiBusy ? "⏳ Жду ответ..." : "Спросить AI ассистента";
+    }
+    if (inputEl) inputEl.disabled = aiBusy;
+    if (clearBtn) clearBtn.disabled = aiBusy || !state.aiHistory.length;
+  };
+
+  const refreshLog = (pendingQuestion = null) => {
+    if (!logEl) return;
+    logEl.innerHTML = renderLogHtml(pendingQuestion);
+    wireTelegramLinks(logEl);
+    logEl.scrollTop = logEl.scrollHeight;
+    syncControls();
+  };
+
+  const sendQuestion = async () => {
+    if (aiBusy) return;
+    const question = (inputEl?.value || "").trim();
+    if (!question) return;
+    haptic("light");
+
+    const historyToSend = state.aiHistory.slice(-12);
+    aiBusy = true;
+    state.modalBusy = true;
+    if (inputEl) inputEl.value = "";
+    refreshLog(question);
+
+    try {
+      const res = await api("/api/assistant/ask", {
+        method: "POST",
+        body: {
+          question,
+          section: sectionId,
+          history: historyToSend,
+        },
+      });
+      state.aiHistory.push({ role: "user", text: question });
+      state.aiHistory.push({ role: "assistant", text: res.answer });
+      if (state.aiHistory.length > 12) {
+        state.aiHistory = state.aiHistory.slice(-12);
+      }
+      haptic("success");
+    } catch (err) {
+      if (inputEl && !inputEl.value) inputEl.value = question;
+      showToast("❌ " + err.message, "error");
+    } finally {
+      aiBusy = false;
+      state.modalBusy = false;
+      refreshLog();
+      inputEl?.focus();
+    }
+  };
+
+  wireTelegramLinks(logEl);
+  if (logEl) logEl.scrollTop = logEl.scrollHeight;
+  inputEl?.addEventListener("input", syncControls);
+  inputEl?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      sendQuestion();
+    }
+  });
+  sendBtn?.addEventListener("click", sendQuestion);
+  syncControls();
+}
+
 // ── Management / Admin (Управление, MEDIUM-12 race-protected) ─────────
 async function renderAdmin(root, renderSeq = state.tabRenderSeq) {
   const [usersRes, auditRes] = await Promise.all([api("/api/admin/users"), api("/api/admin/audit")]);
@@ -4687,7 +4879,10 @@ async function renderAdmin(root, renderSeq = state.tabRenderSeq) {
       ${usersRes.users.map(u => `
         <div class="table-row">
           <div><div class="bold">${esc(u.name || "—")} ${u.is_blocked ? "🚫" : ""}</div><div class="small muted">ID: ${u.telegram_id}</div></div>
-          <span class="pill">${esc(ROLE_RU[u.role] || u.role)}</span>
+          <div class="row-nowrap">
+            <span class="user-apt-count" title="Количество объектов недвижимости">${Number(u.apartments_count || 0)}</span>
+            <span class="pill">${esc(ROLE_RU[u.role] || u.role)}</span>
+          </div>
         </div>`).join("")}
     </div>
     <div class="card">
@@ -4720,6 +4915,7 @@ async function renderAdmin(root, renderSeq = state.tabRenderSeq) {
   };
   document.getElementById("btn-go-hist").onclick = () => { state.activeTab = "history"; renderTab(); };
   bindExportButtons(apt);
+  mountAiHelpButton(root, "admin");
 }
 
 loadBootstrap(true);

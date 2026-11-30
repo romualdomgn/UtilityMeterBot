@@ -184,6 +184,61 @@ async def get_all_users() -> list[User]:
         return list(res.scalars().all())
 
 
+async def get_user_apartments_counts(
+    users: list[User],
+    scope_family_id: int | None = None,
+) -> dict[int, int]:
+    """Return {user.id: apartments_count} for a list of users in a single read session."""
+    if not users:
+        return {}
+    async with UnitOfWork() as s:
+        fam_rows = (
+            await s.execute(
+                select(Apartment.family_id, func.count(Apartment.id)).group_by(Apartment.family_id)
+            )
+        ).all()
+        fam_counts: dict[int, int] = {int(fid): int(cnt) for fid, cnt in fam_rows}
+        total_apts = sum(fam_counts.values())
+
+        user_ids = [u.id for u in users]
+        au_stmt = (
+            select(ApartmentUser.user_id, Apartment.family_id, func.count(func.distinct(Apartment.id)))
+            .join(Apartment, Apartment.id == ApartmentUser.apartment_id)
+            .where(ApartmentUser.user_id.in_(user_ids))
+        )
+        if scope_family_id is not None:
+            au_stmt = au_stmt.where(Apartment.family_id == scope_family_id)
+        au_stmt = au_stmt.group_by(ApartmentUser.user_id, Apartment.family_id)
+        au_rows = (await s.execute(au_stmt)).all()
+
+    tenant_by_user_fam: dict[int, dict[int, int]] = {}
+    for uid, fid, cnt in au_rows:
+        tenant_by_user_fam.setdefault(int(uid), {})[int(fid)] = int(cnt)
+
+    result: dict[int, int] = {}
+    for u in users:
+        is_adm_user = bool(config.ADMIN_TELEGRAM_ID and u.telegram_id == config.ADMIN_TELEGRAM_ID) or u.role == "admin"
+        if is_adm_user:
+            if scope_family_id is not None:
+                result[u.id] = fam_counts.get(scope_family_id, 0)
+            else:
+                result[u.id] = total_apts
+        elif u.role == "landlord":
+            fid = scope_family_id if scope_family_id is not None else u.family_id
+            result[u.id] = fam_counts.get(fid, 0) if fid is not None else 0
+        elif u.role == "tenant":
+            per_fam = tenant_by_user_fam.get(u.id, {})
+            if scope_family_id is not None:
+                result[u.id] = per_fam.get(scope_family_id, 0)
+            elif u.family_id is not None:
+                result[u.id] = per_fam.get(u.family_id, 0)
+            else:
+                result[u.id] = sum(per_fam.values())
+        else:
+            result[u.id] = 0
+    return result
+
+
 async def get_family_scoped_users(family_id: int) -> list[User]:
     """Return users belonging to a family (owners, linked tenants, and attached FamilyOwner)."""
     async with UnitOfWork() as s:

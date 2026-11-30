@@ -7,6 +7,7 @@ services:
     volumes:
       - ./data:/app/data
       - ./.env:/app/.env
+      - ./ai_knowledge:/app/ai_knowledge:ro
 
   tunnel:
     image: cloudflare/cloudflared:latest

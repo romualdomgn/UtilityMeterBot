@@ -178,6 +178,17 @@ class ExportBody(BaseModel):
     apartment_id: int | None = None
 
 
+class AssistantHistoryItem(BaseModel):
+    role: Literal["user", "assistant"]
+    text: str = Field(min_length=1, max_length=2000)
+
+
+class AssistantAskBody(BaseModel):
+    question: str = Field(min_length=1, max_length=500)
+    section: str | None = Field(default=None, max_length=40)
+    history: list[AssistantHistoryItem] = Field(default_factory=list, max_length=12)
+
+
 def parse_iso_date(raw: str | None) -> datetime.date | None:
     if not raw or not raw.strip():
         return None

@@ -11,7 +11,7 @@ from fastapi.staticfiles import StaticFiles
 
 import config
 from services.notifications import BackgroundTaskManager
-from webapp.routers import admin, apartments, families, readings, tenants
+from webapp.routers import admin, apartments, assistant, families, readings, tenants
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 NO_CACHE_PATHS = frozenset({"/", "/index.html", "/app.js", "/style.css"})
@@ -133,6 +133,7 @@ def create_web_app(
     app.include_router(tenants.router)
     app.include_router(families.router)
     app.include_router(admin.router)
+    app.include_router(assistant.router)
 
     @app.get("/", include_in_schema=False)
     @app.get("/index.html", include_in_schema=False)

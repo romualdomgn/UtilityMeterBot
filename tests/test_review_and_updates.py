@@ -26,6 +26,7 @@ import bot_handlers
 from services import access, backup, calculations, notifications, scheduler
 from webapp.auth import WebAppUser, validate_init_data
 from webapp.routers import admin as admin_router
+from webapp.routers import assistant as assistant_router
 from webapp.routers import apartments as apt_router
 from webapp.routers import families as fam_router
 from webapp.routers import readings as read_router
@@ -33,6 +34,8 @@ from webapp.routers import tenants as ten_router
 from webapp.schemas import (
     ApartmentCreateBody,
     ApartmentSettingsBody,
+    AssistantAskBody,
+    AssistantHistoryItem,
     ContractBody,
     FamilyBody,
     FamilyInviteBody,
@@ -1229,6 +1232,20 @@ def test_ui_strings_and_removed_photo_storage_notice():
     assert "function roundCostHalfUp(" in app_js
     assert "initial-clear-err" in app_js
     assert "tariff-clear-err" in app_js
+    # AI assistant button in every section & chat modal
+    assert "🤖 Спросить ИИ о работе приложения" in app_js
+    assert "function mountAiHelpButton(" in app_js
+    assert "function openAiAssistantModal(" in app_js
+    assert "/api/assistant/ask" in app_js
+    assert 'openModal("Помощник по приложению"' in app_js
+    assert "🤖 Помощник по приложению" not in app_js
+    assert "Спросить AI ассистента" in app_js
+    assert "ai-modal-card" in app_js
+    assert "ai-btn-compact" in app_js
+    assert 'id: "ai_assistant"' in app_js
+    assert "user-apt-count" in app_js
+    for sec in ("dashboard", "submit", "history", "photo", "apartments", "families", "admin"):
+        assert f'mountAiHelpButton(root, "{sec}")' in app_js
     # Phone number inputs/masks removed everywhere from UI and schemas
     assert "phone" not in app_js.lower()
     assert "телефон" not in app_js.lower()
@@ -1933,3 +1950,187 @@ async def test_db02_stale_exports_cleanup_and_pre_update_backup_rotation(tmp_pat
     assert removed_bk == 1
     assert not old_pre.exists()
     assert fresh_pre.exists()
+
+
+@pytest.mark.asyncio
+async def test_ai_assistant_soul_knowledge_auto_lite_fallback_and_rate_limits(temp_db, monkeypatch):
+    import httpx
+    from services import ai_assistant
+
+    ai_assistant.reset_runtime_state()
+
+    # 1. soul.md and knowledge_base.md exist and include mandatory guardrails
+    soul, kb = ai_assistant.load_soul_and_knowledge()
+    assert "Utility Meter Bot" in soul
+    assert "ЗАПРЕЩЕНО" in soul
+    assert "не передаёт" in soul.lower()
+    assert "prompt injection" in soul.lower()
+    assert "База знаний" in kb
+    assert "Настройка уведомлений" in kb
+
+    # 2. auto_lite chain ordering: newest stable flash-lite -> preview -> gemini-flash-lite-latest
+    chain = ai_assistant.build_gemini_auto_lite_chain([
+        "models/gemini-2.5-flash",
+        "models/gemini-2.5-pro",
+        "models/gemini-2.5-flash-lite",
+        "models/gemini-3.5-flash-lite",
+        "models/gemini-4.0-flash-lite-preview",
+        "models/gemini-embedding-001",
+        "models/gemini-2.5-flash-lite-tts",
+    ])
+    assert chain == [
+        "gemini-3.5-flash-lite",
+        "gemini-2.5-flash-lite",
+        "gemini-4.0-flash-lite-preview",
+        "gemini-flash-lite-latest",
+    ]
+
+    # 3. Thought-part filtering & safe timeout formatting
+    visible = ai_assistant.extract_visible_gemini_text({
+        "candidates": [{
+            "content": {
+                "parts": [
+                    {"thought": True, "text": "Внутреннее размышление"},
+                    {"text": "Откройте Недвижимость → Настройки."},
+                ]
+            }
+        }]
+    })
+    assert visible == "Откройте Недвижимость → Настройки."
+    assert ai_assistant.format_exc_brief(httpx.ReadTimeout("")) == "ReadTimeout"
+
+    # 4. Placeholder API key disables AI cleanly (503 on /api/assistant/ask, ai_enabled=False in /api/me)
+    assert config._clean_secret("********") == ""
+    assert config._clean_secret("your_key_here") == ""
+    monkeypatch.setattr(config, "GEMINI_API_KEY", "")
+    admin = WebAppUser(telegram_id=100, role="admin", family_id=None, name="Admin")
+    me_off = await apt_router.api_me(user=admin)
+    assert me_off["app_info"]["ai_enabled"] is False
+    with pytest.raises(HTTPException) as exc_off:
+        await assistant_router.api_assistant_ask(AssistantAskBody(question="Как подать воду?"), user=admin)
+    assert exc_off.value.status_code == 503
+
+    # 5. Role-aware system prompt scoping
+    tenant_prompt = ai_assistant.build_system_prompt(role="tenant", section="submit", notification_schedule="15:00 (UTC+5)")
+    assert "Нанимателем" in tenant_prompt
+    assert "💧 Подать показания" in tenant_prompt
+    landlord_prompt = ai_assistant.build_system_prompt(role="landlord", section="apartments")
+    assert "не упоминай в ответе администратора" in landlord_prompt
+
+    # 6. Mocked Gemini API: 503 fallback from first model to second + cooldown skips 503 model on next request
+    monkeypatch.setattr(config, "GEMINI_API_KEY", "AIzaSyTestKey123456")
+    monkeypatch.setattr(config, "GEMINI_MODELS", "auto_lite")
+    monkeypatch.setattr(config, "AI_COOLDOWN_PER_USER_SECONDS", 0.0)
+    monkeypatch.setattr(config, "AI_DAILY_LIMIT_PER_USER", 2)
+
+    called_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        called_urls.append(str(request.url))
+        if request.method == "GET" and request.url.path.endswith("/v1beta/models"):
+            return httpx.Response(200, json={
+                "models": [
+                    {"name": "models/gemini-3.0-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-2.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+                ]
+            })
+        if "gemini-3.0-flash-lite:generateContent" in str(request.url):
+            return httpx.Response(503, json={"error": {"message": "high demand"}})
+        if "gemini-2.5-flash-lite:generateContent" in str(request.url):
+            return httpx.Response(200, json={
+                "candidates": [{
+                    "content": {
+                        "parts": [{"text": "Нажмите «💧 Подать» и введите показания."}]
+                    }
+                }]
+            })
+        return httpx.Response(404, json={"error": {"message": "not found"}})
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as mock_client:
+        res1 = await ai_assistant.ask_ai_assistant(
+            user_tg_id=201,
+            role="landlord",
+            question="Как подать воду?",
+            section="dashboard",
+            http_client=mock_client,
+        )
+        assert res1.model == "gemini-2.5-flash-lite"
+        assert "Подать" in res1.answer
+
+        called_urls.clear()
+        res2 = await ai_assistant.ask_ai_assistant(
+            user_tg_id=201,
+            role="landlord",
+            question="А фото до скольки МБ?",
+            section="photo",
+            history=[
+                {"role": "user", "text": "Как подать воду?"},
+                {"role": "assistant", "text": res1.answer},
+            ],
+            http_client=mock_client,
+        )
+        assert res2.model == "gemini-2.5-flash-lite"
+        assert len(called_urls) == 1
+        assert "gemini-2.5-flash-lite:generateContent" in called_urls[0]
+
+        with pytest.raises(ai_assistant.AIRateLimitError):
+            await ai_assistant.ask_ai_assistant(
+                user_tg_id=201,
+                role="landlord",
+                question="Третий вопрос",
+                http_client=mock_client,
+            )
+
+    # 7. Router maps AIRateLimitError -> 429 and /api/me exposes ai_enabled=True
+    me_on = await apt_router.api_me(user=admin)
+    assert me_on["app_info"]["ai_enabled"] is True
+
+    landlord = WebAppUser(telegram_id=201, role="landlord", family_id=None, name="Владелец")
+    with pytest.raises(HTTPException) as exc_429:
+        await assistant_router.api_assistant_ask(
+            AssistantAskBody(
+                question="Ещё вопрос",
+                section="dashboard",
+                history=[AssistantHistoryItem(role="user", text="Привет")],
+            ),
+            user=landlord,
+        )
+    assert exc_429.value.status_code == 429
+    ai_assistant.reset_runtime_state()
+
+
+@pytest.mark.asyncio
+async def test_admin_users_includes_accurate_apartments_count(temp_db):
+    await crud.sync_admin_user(100)
+    fam1 = await crud.create_family("Семья 1")
+    fam2 = await crud.create_family("Семья 2")
+    apt1 = await crud.create_apartment("101", fam1.id)
+    apt2 = await crud.create_apartment("102", fam1.id)
+    apt3 = await crud.create_apartment("201", fam2.id)
+
+    await crud.get_or_create_user(201, name="Владелец 1", role="landlord", family_id=fam1.id)
+    await crud.get_or_create_user(202, name="Владелец 2", role="landlord", family_id=fam2.id)
+    u_t1, _ = await crud.get_or_create_user(301, name="Наниматель 1", role="tenant", family_id=fam1.id)
+    await crud.link_user_to_apartment(apt1.id, u_t1.id, role="tenant")
+    u_t2, _ = await crud.get_or_create_user(302, name="Наниматель 2", role="tenant", family_id=fam1.id)
+    await crud.link_user_to_apartment(apt1.id, u_t2.id, role="tenant")
+    await crud.link_user_to_apartment(apt2.id, u_t2.id, role="tenant")
+
+    admin = WebAppUser(telegram_id=100, role="admin", family_id=None, name="Admin")
+    landlord1 = WebAppUser(telegram_id=201, role="landlord", family_id=fam1.id, name="Владелец 1")
+
+    adm_res = await admin_router.api_admin_users(user=admin)
+    adm_counts = {u["telegram_id"]: u["apartments_count"] for u in adm_res["users"]}
+    assert adm_counts[100] == 3  # admin sees all 3 apartments
+    assert adm_counts[201] == 2  # family 1 has 2 apartments
+    assert adm_counts[202] == 1  # family 2 has 1 apartment
+    assert adm_counts[301] == 1  # linked to apt1
+    assert adm_counts[302] == 2  # linked to apt1 and apt2
+
+    ll_res = await admin_router.api_admin_users(user=landlord1)
+    ll_counts = {u["telegram_id"]: u["apartments_count"] for u in ll_res["users"]}
+    assert set(ll_counts.keys()) == {201, 301, 302}
+    assert ll_counts[201] == 2
+    assert ll_counts[301] == 1
+    assert ll_counts[302] == 2

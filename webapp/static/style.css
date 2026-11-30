@@ -769,3 +769,139 @@ input.int-mask {
   -webkit-user-select: text;
   word-break: break-word;
 }
+
+.ai-help-card {
+  padding: 10px 12px;
+}
+
+.ai-ask-trigger-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.ai-chat-log {
+  max-height: 44vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 4px 2px 8px;
+  margin-bottom: 10px;
+}
+
+.ai-empty-hint {
+  background: var(--bg2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: var(--hint);
+}
+
+.ai-msg {
+  padding: 9px 12px;
+  border-radius: 12px;
+  font-size: 13.5px;
+  line-height: 1.45;
+  word-break: break-word;
+  max-width: 94%;
+}
+
+.ai-msg-user {
+  align-self: flex-end;
+  background: var(--accent);
+  color: var(--accent-text);
+  border-bottom-right-radius: 4px;
+}
+
+.ai-msg-bot {
+  align-self: flex-start;
+  background: var(--bg2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-bottom-left-radius: 4px;
+}
+
+.ai-msg-loading {
+  color: var(--hint);
+  font-style: italic;
+}
+
+.ai-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ai-textarea {
+  width: 100%;
+  min-height: 64px;
+  max-height: 130px;
+  resize: vertical;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg2);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 1.4;
+}
+
+.ai-textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.ai-modal-card {
+  padding: 12px 14px;
+}
+
+.ai-modal-card #modal-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--hint);
+  margin: 0 0 6px;
+  line-height: 1.25;
+}
+
+.ai-modal-card .ai-chat-log {
+  max-height: 50vh;
+  margin-bottom: 8px;
+}
+
+.ai-modal-card .ai-composer {
+  gap: 6px;
+}
+
+.ai-modal-card #modal-actions {
+  margin-top: 8px;
+  gap: 6px;
+}
+
+.ai-btn-compact {
+  padding: 6px 10px;
+  font-size: 12.5px;
+  line-height: 1.25;
+  border-radius: 8px;
+}
+
+.user-apt-count {
+  min-width: 24px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg2);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}

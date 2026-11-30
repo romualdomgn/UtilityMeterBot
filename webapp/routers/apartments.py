@@ -35,6 +35,7 @@ from services.calculations import (
     get_month_base_info,
     get_prev_value,
 )
+from services.ai_assistant import is_ai_enabled
 from services.notifications import dispatch_notification, notify_tenant_removed
 from webapp.auth import WebAppUser, get_current_user
 from webapp.schemas import (
@@ -155,6 +156,7 @@ async def api_me(request: Request = None, user: WebAppUser = Depends(get_current
             "timezone_offset": tz_offset,
             "notification_hour": notif_hour,
             "notification_minute": notif_minute,
+            "ai_enabled": is_ai_enabled(),
         },
     }
 
