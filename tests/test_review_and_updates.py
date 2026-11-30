@@ -1244,6 +1244,7 @@ def test_ui_strings_and_removed_photo_storage_notice():
     assert "ai-btn-compact" in app_js
     assert 'id: "ai_assistant"' in app_js
     assert "user-apt-count" in app_js
+    assert 'state.user.role === "admin" && u.apartments_count !== undefined' in app_js
     for sec in ("dashboard", "submit", "history", "photo", "apartments", "families", "admin"):
         assert f'mountAiHelpButton(root, "{sec}")' in app_js
     # Phone number inputs/masks removed everywhere from UI and schemas
@@ -2128,9 +2129,7 @@ async def test_admin_users_includes_accurate_apartments_count(temp_db):
     assert adm_counts[301] == 1  # linked to apt1
     assert adm_counts[302] == 2  # linked to apt1 and apt2
 
+    # Non-admin (landlord) MUST NOT receive apartments_count in /api/admin/users
     ll_res = await admin_router.api_admin_users(user=landlord1)
-    ll_counts = {u["telegram_id"]: u["apartments_count"] for u in ll_res["users"]}
-    assert set(ll_counts.keys()) == {201, 301, 302}
-    assert ll_counts[201] == 2
-    assert ll_counts[301] == 1
-    assert ll_counts[302] == 2
+    assert {u["telegram_id"] for u in ll_res["users"]} == {201, 301, 302}
+    assert all("apartments_count" not in u for u in ll_res["users"])

@@ -107,29 +107,27 @@ async def api_export(
 @router.get("/api/admin/users")
 async def api_admin_users(user: WebAppUser = Depends(get_current_user)):
     require_role(user, ("admin", "landlord"))
-    if is_admin(user.telegram_id):
+    viewer_is_admin = is_admin(user.telegram_id)
+    if viewer_is_admin:
         users = await crud.get_all_users()
         apt_counts = await crud.get_user_apartments_counts(users, scope_family_id=None)
     else:
         users = await crud.get_family_scoped_users(user.family_id) if user.family_id else []
-        apt_counts = (
-            await crud.get_user_apartments_counts(users, scope_family_id=user.family_id)
-            if user.family_id
-            else {}
-        )
-    return {
-        "users": [
-            {
-                "telegram_id": u.telegram_id,
-                "name": resolve_user_display_name(u, user.role, user.telegram_id),
-                "role": u.role,
-                "family_id": u.family_id,
-                "is_blocked": u.is_blocked,
-                "apartments_count": apt_counts.get(u.id, 0),
-            }
-            for u in users
-        ]
-    }
+        apt_counts = {}
+
+    items = []
+    for u in users:
+        entry = {
+            "telegram_id": u.telegram_id,
+            "name": resolve_user_display_name(u, user.role, user.telegram_id),
+            "role": u.role,
+            "family_id": u.family_id,
+            "is_blocked": u.is_blocked,
+        }
+        if viewer_is_admin:
+            entry["apartments_count"] = apt_counts.get(u.id, 0)
+        items.append(entry)
+    return {"users": items}
 
 
 @router.get("/api/admin/audit")

@@ -4880,7 +4880,7 @@ async function renderAdmin(root, renderSeq = state.tabRenderSeq) {
         <div class="table-row">
           <div><div class="bold">${esc(u.name || "—")} ${u.is_blocked ? "🚫" : ""}</div><div class="small muted">ID: ${u.telegram_id}</div></div>
           <div class="row-nowrap">
-            <span class="user-apt-count" title="Количество объектов недвижимости">${Number(u.apartments_count || 0)}</span>
+            ${state.user.role === "admin" && u.apartments_count !== undefined && u.apartments_count !== null ? `<span class="user-apt-count" title="Количество объектов недвижимости">${Number(u.apartments_count)}</span>` : ""}
             <span class="pill">${esc(ROLE_RU[u.role] || u.role)}</span>
           </div>
         </div>`).join("")}
