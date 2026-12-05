@@ -37,6 +37,7 @@ from webapp.schemas import (
     AssistantAskBody,
     AssistantHistoryItem,
     ContractBody,
+    ElectricityReadingBody,
     FamilyBody,
     FamilyInviteBody,
     FamilyOwnerBody,
@@ -1245,6 +1246,19 @@ def test_ui_strings_and_removed_photo_storage_notice():
     assert 'id: "ai_assistant"' in app_js
     assert "user-apt-count" in app_js
     assert 'state.user.role === "admin" && u.apartments_count !== undefined' in app_js
+    # Statistics modal on Dashboard (single-month selector, units/rubles toggle, after_cold & totals)
+    assert 'id="open-statistics"' in app_js
+    assert "📈 Статистика" in app_js
+    assert "function openStatistics(" in app_js
+    assert "function statisticsRowsHtml(" in app_js
+    assert "parsePeriodLabelYearMonth" in app_js
+    assert "statsReqSeq" in app_js
+    assert "billingCache" in app_js
+    assert "📏 В единицах" in app_js
+    assert "💰 В рублях" in app_js
+    assert "stats-total-row" in app_js
+    assert "stats-total-row" in style_css
+    assert ".btn-wide" not in style_css
     for sec in ("dashboard", "submit", "history", "photo", "apartments", "families", "admin"):
         assert f'mountAiHelpButton(root, "{sec}")' in app_js
     # Phone number inputs/masks removed everywhere from UI and schemas
@@ -2133,3 +2147,59 @@ async def test_admin_users_includes_accurate_apartments_count(temp_db):
     ll_res = await admin_router.api_admin_users(user=landlord1)
     assert {u["telegram_id"] for u in ll_res["users"]} == {201, 301, 302}
     assert all("apartments_count" not in u for u in ll_res["users"])
+
+
+@pytest.mark.asyncio
+async def test_dashboard_statistics_history_payload_and_guide_sync(temp_db, monkeypatch):
+    fam = await crud.create_family("Семья Статистика")
+    apt = await crud.create_apartment(
+        "55",
+        fam.id,
+        property_type="house",
+        enabled_meters=["cold_water", "irrigation", "t"],
+        irrigation_mode="after_cold",
+    )
+    await crud.get_or_create_user(201, name="Владелец", role="landlord", family_id=fam.id)
+    u_t, _ = await crud.get_or_create_user(301, name="Наниматель", role="tenant", family_id=fam.id)
+    await crud.link_user_to_apartment(apt.id, u_t.id, role="tenant")
+
+    await operations.update_initial_readings_atomic(apt.id, {"cold_water": 100, "irrigation": 20, "t": 500}, 201)
+    await crud.set_tariff(apt.id, "cold_water", Decimal("40"), datetime.date(2026, 1, 1), 201)
+    await crud.set_tariff(apt.id, "sewerage", Decimal("30"), datetime.date(2026, 1, 1), 201)
+    await crud.set_tariff(apt.id, "t", Decimal("5"), datetime.date(2026, 1, 1), 201)
+
+    landlord = WebAppUser(telegram_id=201, role="landlord", family_id=fam.id, name="Владелец")
+    tenant = WebAppUser(telegram_id=301, role="tenant", family_id=fam.id, name="Наниматель")
+    req = make_request()
+
+    monkeypatch.setattr(read_router, "local_today", lambda: datetime.date(2026, 10, 20))
+    monkeypatch.setattr(calculations, "local_today", lambda: datetime.date(2026, 10, 20))
+    await read_router.api_submit_water(apt.id, WaterReadingBody(cold_water=112, irrigation=24), req, user=landlord)
+    await read_router.api_submit_electricity(apt.id, ElectricityReadingBody(t=550), req, user=landlord)
+
+    # Next month (Nov 2026) has no readings yet -> /history still returns current period + Oct in months
+    monkeypatch.setattr(calculations, "local_today", lambda: datetime.date(2026, 11, 5))
+    cur_hist = await read_router.api_history(apt.id, year=None, month=None, user=tenant)
+    assert cur_hist["months"] == [{"year": 2026, "month": 10}]
+    assert cur_hist["billing"]["period_label"] == "Ноябрь 2026"
+    assert cur_hist["billing"]["is_complete"] is False
+
+    # Selecting Oct 2026 returns full units & rubles including after_cold sewerage deduction for both roles
+    oct_hist = await read_router.api_history(apt.id, year=2026, month=10, user=tenant)
+    bill = oct_hist["billing"]
+    assert bill["period_label"] == "Октябрь 2026"
+    assert bill["irrigation_mode"] == "after_cold"
+    assert bill["meters"]["cold_water"]["consumption"] == 12
+    assert bill["meters"]["cold_water"]["cost"] == 480
+    assert bill["meters"]["irrigation"]["consumption"] == 4
+    assert bill["sewerage"]["consumption"] == 8  # 12 - 4
+    assert bill["sewerage"]["cost"] == 240
+    assert bill["meters"]["t"]["consumption"] == 50
+    assert bill["meters"]["t"]["cost"] == 250
+    assert bill["grand_total"] == 480 + 240 + 250
+    assert bill["is_complete"] is True
+
+    # Knowledge base & guide mention Statistics
+    base_dir = Path(__file__).resolve().parent.parent
+    kb_md = (base_dir / "ai_knowledge" / "knowledge_base.md").read_text(encoding="utf-8")
+    assert "📈 Статистика" in kb_md

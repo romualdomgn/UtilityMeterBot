@@ -14,6 +14,7 @@ const state = {
   historyMonth: "",
   aptReqSeq: 0,
   histReqSeq: 0,
+  statsReqSeq: 0,
   tabRenderSeq: 0,
   reorderMode: false,
   modalBusy: false,
@@ -23,6 +24,11 @@ const state = {
 
 const ROLE_RU = { admin: "Администратор", landlord: "Владелец", tenant: "Наниматель", revoked: "Отозван" };
 const MONTH_RU = ["", "Янв", "Фев", "Мар", "Апр", "Май", "Июн", "Июл", "Авг", "Сен", "Окт", "Ноя", "Дек"];
+const MONTH_FULL_RU_TO_NUM = {
+  "Январь": 1, "Февраль": 2, "Март": 3, "Апрель": 4,
+  "Май": 5, "Июнь": 6, "Июль": 7, "Август": 8,
+  "Сентябрь": 9, "Октябрь": 10, "Ноябрь": 11, "Декабрь": 12,
+};
 const VERIFY_INTERVALS = [
   { id: "6m", label: "Полгода" },
   { id: "3m", label: "3 месяца" },
@@ -994,6 +1000,278 @@ function renderSewerageRow(sew, billing = null) {
     </div>`;
 }
 
+function parsePeriodLabelYearMonth(periodLabel) {
+  const m = String(periodLabel || "").trim().match(/^([А-Яа-яЁё]+)\s+(\d{4})$/);
+  if (!m) return null;
+  const month = MONTH_FULL_RU_TO_NUM[m[1]];
+  const year = Number(m[2]);
+  if (!month || !Number.isInteger(year)) return null;
+  return { year, month };
+}
+
+function statisticsRowsHtml(billing, mode) {
+  const meterList = Object.values(billing?.meters || {});
+  const isIrrAfterCold = billing?.irrigation_mode === "after_cold" && Boolean(billing?.meters?.irrigation);
+  const rows = [];
+
+  const pushMeterRow = (m) => {
+    const label = m.meter_type === "t" ? "⚡ Электричество" : (m.label || m.meter_type);
+    const unit = m.unit || "";
+    const isAfterColdIrr = m.meter_type === "irrigation" && isIrrAfterCold;
+    const subParts = [];
+    let rightHtml;
+
+    if (!m.submitted) {
+      subParts.push("Не подано");
+      if (mode === "cost") {
+        rightHtml = isAfterColdIrr
+          ? `<span class="small muted">в ХВС</span>`
+          : `<span class="small muted">0 ₽</span>`;
+      } else {
+        rightHtml = `<span class="small muted">0 ${esc(unit)}</span>`;
+      }
+    } else if (!m.has_base) {
+      subParts.push("Нет начального показания");
+      rightHtml = `<span class="small muted">—</span>`;
+    } else if (mode === "cost") {
+      if (isAfterColdIrr) {
+        subParts.push(`расход ${fmtNum(m.consumption)} ${unit}, по тарифу ХВС`);
+        rightHtml = `<span class="small muted">в ХВС</span>`;
+      } else if (!m.has_tariff) {
+        subParts.push("Не задан тариф");
+        rightHtml = `<span class="small muted">—</span>`;
+      } else {
+        if (m.replaced) subParts.push("замена счётчика");
+        rightHtml = `<div class="bold">${fmtNum(m.cost)} ₽</div>`;
+      }
+    } else {
+      if (isAfterColdIrr) subParts.push("вычет из водоотведения");
+      if (m.replaced) subParts.push("замена счётчика");
+      rightHtml = `<div class="bold">${fmtNum(m.consumption)} ${esc(unit)}</div>`;
+    }
+
+    rows.push(`
+      <div class="table-row">
+        <div>
+          <div class="bold">${esc(label)}</div>
+          ${subParts.length ? `<div class="small muted">${esc(subParts.join(" · "))}</div>` : ""}
+        </div>
+        ${rightHtml}
+      </div>`);
+  };
+
+  const pushSewerageRow = (sew) => {
+    const label = sew.label || "🚰 Водоотведение";
+    const subParts = [];
+    let rightHtml;
+
+    if (!sew.submitted) {
+      subParts.push("Не подано");
+      rightHtml = mode === "cost"
+        ? `<span class="small muted">0 ₽</span>`
+        : `<span class="small muted">0 м³</span>`;
+    } else if (!sew.has_base) {
+      subParts.push("Нет начального показания");
+      rightHtml = `<span class="small muted">—</span>`;
+    } else if (mode === "cost") {
+      if (sew.has_tariff === false) {
+        subParts.push("Не задан тариф");
+        rightHtml = `<span class="small muted">—</span>`;
+      } else {
+        rightHtml = `<div class="bold">${fmtNum(sew.cost)} ₽</div>`;
+      }
+    } else {
+      rightHtml = `<div class="bold">${fmtNum(sew.consumption)} м³</div>`;
+    }
+
+    rows.push(`
+      <div class="table-row">
+        <div>
+          <div class="bold">${esc(label)}</div>
+          ${subParts.length ? `<div class="small muted">${esc(subParts.join(" · "))}</div>` : ""}
+        </div>
+        ${rightHtml}
+      </div>`);
+  };
+
+  let sewerageInserted = false;
+  meterList.forEach((m, idx) => {
+    pushMeterRow(m);
+    const isDomWater = m.meter_type === "cold_water" || m.meter_type === "hot_water";
+    const nextIsDomWater = meterList[idx + 1] && (meterList[idx + 1].meter_type === "cold_water" || meterList[idx + 1].meter_type === "hot_water");
+    if (billing?.sewerage && isDomWater && !nextIsDomWater && !sewerageInserted) {
+      pushSewerageRow(billing.sewerage);
+      sewerageInserted = true;
+    }
+  });
+  if (billing?.sewerage && !sewerageInserted) {
+    pushSewerageRow(billing.sewerage);
+  }
+
+  if (!rows.length) {
+    return `<p class="muted center">За выбранный месяц нет данных.</p>`;
+  }
+
+  if (mode === "cost" && billing?.grand_total !== undefined && billing?.grand_total !== null) {
+    const totalLabel = billing.is_complete === false ? "💰 Итого (предв.)" : "💰 Итого";
+    rows.push(`
+      <div class="table-row stats-total-row">
+        <div class="bold">${totalLabel}</div>
+        <div class="bold">${fmtNum(billing.grand_total)} ₽</div>
+      </div>`);
+  }
+
+  const incompleteBanner = (billing?.is_complete === false && billing?.incomplete_reasons?.length)
+    ? `<div class="incomplete-banner">ℹ️ Предварительный расчёт: ${esc(billing.incomplete_reasons.join(", "))}</div>`
+    : "";
+
+  return rows.join("") + incompleteBanner;
+}
+
+async function openStatistics() {
+  const aptId = state.selectedAptId;
+  const apt = state.aptDetail?.apartment;
+  if (!aptId || !apt) return;
+
+  haptic("light");
+  const openSeq = ++state.statsReqSeq;
+  const billingCache = new Map();
+  let currentMode = "volume";
+  let currentMonthKey = "";
+  let monthReqSeq = 0;
+
+  openModal(`📈 Статистика — ${propShort(apt)}`, `
+    <div id="stats-modal-body">
+      <div class="stats-loading-inline">
+        <span class="spinner"></span>
+        <span>Загружаю статистику...</span>
+      </div>
+    </div>
+  `, [{ label: "Закрыть", cls: "btn-secondary" }]);
+
+  const renderRowsFromCache = () => {
+    const periodEl = document.getElementById("stats-period");
+    const rowsEl = document.getElementById("stats-rows");
+    if (!rowsEl) return;
+    const billing = billingCache.get(currentMonthKey);
+    if (!billing) return;
+    if (periodEl) periodEl.textContent = billing.period_label || "";
+    rowsEl.innerHTML = statisticsRowsHtml(billing, currentMode);
+  };
+
+  try {
+    const data = await api(`/api/apartments/${aptId}/history`);
+    if (openSeq !== state.statsReqSeq || aptId !== state.selectedAptId) return;
+    const container = document.getElementById("stats-modal-body");
+    if (!container) return;
+
+    const rawMonths = Array.isArray(data.months) ? data.months : [];
+    const curPeriod = parsePeriodLabelYearMonth(data.billing?.period_label);
+    const monthsList = [];
+
+    if (curPeriod) {
+      const curKey = `${curPeriod.year}-${curPeriod.month}`;
+      if (data.billing) billingCache.set(curKey, data.billing);
+      const hasCurInRaw = rawMonths.some(m => m.year === curPeriod.year && m.month === curPeriod.month);
+      if (!hasCurInRaw) {
+        monthsList.push({ year: curPeriod.year, month: curPeriod.month, label: `${MONTH_RU[curPeriod.month]} ${curPeriod.year} (текущий)` });
+      }
+    } else if (data.billing) {
+      billingCache.set("", data.billing);
+    }
+
+    for (const m of rawMonths) {
+      monthsList.push({
+        year: m.year,
+        month: m.month,
+        label: `${MONTH_RU[m.month]} ${m.year}`,
+      });
+    }
+
+    if (!monthsList.length) {
+      monthsList.push({ year: null, month: null, label: data.billing?.period_label || "Текущий месяц" });
+      if (data.billing) billingCache.set("", data.billing);
+    }
+
+    currentMonthKey = monthsList[0].year ? `${monthsList[0].year}-${monthsList[0].month}` : "";
+    const monthOptionsHtml = monthsList.map(m => {
+      const key = m.year ? `${m.year}-${m.month}` : "";
+      return `<option value="${key}" ${key === currentMonthKey ? "selected" : ""}>${esc(m.label)}</option>`;
+    }).join("");
+
+    container.innerHTML = `
+      <div class="field">
+        <label for="stats-month">Месяц</label>
+        <select id="stats-month">${monthOptionsHtml}</select>
+      </div>
+      <div class="subtabs" id="stats-mode-tabs">
+        <button type="button" class="subtab active" data-stats-mode="volume">📏 В единицах</button>
+        <button type="button" class="subtab" data-stats-mode="cost">💰 В рублях</button>
+      </div>
+      <div id="stats-period" class="small muted"></div>
+      <div id="stats-rows" class="mt-8"></div>
+    `;
+
+    const loadMonthBilling = async (key) => {
+      currentMonthKey = key;
+      if (billingCache.has(key)) {
+        renderRowsFromCache();
+        return;
+      }
+      const reqId = ++monthReqSeq;
+      const rowsEl = document.getElementById("stats-rows");
+      if (rowsEl) {
+        rowsEl.innerHTML = `
+          <div class="stats-loading-inline">
+            <span class="spinner"></span>
+            <span>Загружаю данные за месяц...</span>
+          </div>`;
+      }
+      try {
+        const [year, month] = key.split("-");
+        const resp = await api(`/api/apartments/${aptId}/history?year=${year}&month=${month}`);
+        if (openSeq !== state.statsReqSeq || reqId !== monthReqSeq || key !== currentMonthKey) return;
+        billingCache.set(key, resp.billing);
+        renderRowsFromCache();
+      } catch (err) {
+        if (openSeq !== state.statsReqSeq || reqId !== monthReqSeq) return;
+        showToast("❌ " + (err.message || "Не удалось загрузить статистику"), "error");
+        const curRowsEl = document.getElementById("stats-rows");
+        if (curRowsEl) {
+          curRowsEl.innerHTML = `<p class="small muted center">⚠️ ${esc(err.message || "Ошибка загрузки")}</p>`;
+        }
+      }
+    };
+
+    document.getElementById("stats-month")?.addEventListener("change", (e) => {
+      haptic("light");
+      loadMonthBilling(e.target.value);
+    });
+
+    document.querySelectorAll("#stats-mode-tabs [data-stats-mode]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const nextMode = btn.dataset.statsMode;
+        if (!nextMode || nextMode === currentMode) return;
+        haptic("light");
+        currentMode = nextMode;
+        document.querySelectorAll("#stats-mode-tabs [data-stats-mode]").forEach(b => {
+          b.classList.toggle("active", b === btn);
+        });
+        renderRowsFromCache();
+      });
+    });
+
+    await loadMonthBilling(currentMonthKey);
+  } catch (err) {
+    if (openSeq !== state.statsReqSeq) return;
+    const container = document.getElementById("stats-modal-body");
+    if (container) {
+      container.innerHTML = `<p class="small muted center">⚠️ ${esc(err.message || "Не удалось загрузить статистику")}</p>`;
+    }
+    showToast("❌ " + (err.message || "Не удалось загрузить статистику"), "error");
+  }
+}
+
 function renderDashboard(root) {
   const isTenant = state.user.role === "tenant";
   if (!state.aptDetail) {
@@ -1105,6 +1383,9 @@ function renderDashboard(root) {
       <h3>📊 Расход за ${esc(billing.period_label)}</h3>
       ${rows || `<p class="small muted">Нет подключённых счётчиков.</p>`}
     </div>
+    <div class="card">
+      <button type="button" class="btn btn-secondary" id="open-statistics">📈 Статистика</button>
+    </div>
     ${quickButtons.length ? `<div class="${quickGridClass}">${quickButtons.join("")}</div>` : ""}
   `;
 
@@ -1119,6 +1400,7 @@ function renderDashboard(root) {
     };
   });
 
+  document.getElementById("open-statistics")?.addEventListener("click", openStatistics);
   document.getElementById("quick-water")?.addEventListener("click", () => { state.activeTab = "submit"; state.submitSubtab = "water"; renderTab(); });
   document.getElementById("quick-elec")?.addEventListener("click", () => { state.activeTab = "submit"; state.submitSubtab = "electricity"; renderTab(); });
   document.getElementById("quick-gas")?.addEventListener("click", () => { state.activeTab = "submit"; state.submitSubtab = "gas"; renderTab(); });
@@ -4497,6 +4779,7 @@ function getAppGuideTopics() {
           <li><b>Переключение объектов:</b> используйте кнопки-чипы вверху или выпадающий список в шапке.</li>
           <li><b>Жёлтый значок 🟡:</b> появляется на объекте, если хотя бы один подключённый счётчик не сдан после установленного дня подачи.</li>
           <li><b>Водоотведение и полив:</b> для квартир водоотведение считается как ХВС + ГВС; для дома с поливом после ХВС — как ХВС (+ ГВС) минус Полив, а при параллельном подключении полив считается по отдельному тарифу.</li>
+          <li><b>📈 Статистика:</b> кнопка на вкладке «Обзор» открывает помесячную сводку по выбранному месяцу с переключением отображения в единицах измерения (м³, кВт·ч) или в рублях (с итоговой суммой).</li>
         </ul>
       </div>`,
   },

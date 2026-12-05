@@ -905,3 +905,19 @@ input.int-mask {
   justify-content: center;
   flex-shrink: 0;
 }
+
+.stats-total-row {
+  border-top: 1.5px solid var(--border);
+  margin-top: 4px;
+  padding-top: 10px;
+}
+
+.stats-loading-inline {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 18px 8px;
+  color: var(--hint);
+  font-size: 13px;
+}
