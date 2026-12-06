@@ -2475,3 +2475,83 @@ async def test_edit_and_delete_archived_tariff_history_entries_and_permissions(t
     assert hist2["items"][0]["id"] == rec_2025["id"]
     assert hist2["items"][0]["rate"] == 43.5
     assert hist2["items"][0]["effective_to"] is None
+
+
+@pytest.mark.asyncio
+async def test_tariff_history_sorts_active_tariffs_first_regardless_of_year(temp_db, monkeypatch):
+    fam = await crud.create_family("Семья Сортировка Тарифов")
+    apt = await crud.create_apartment(
+        "75",
+        fam.id,
+        enabled_meters=["cold_water", "hot_water", "t1", "t2", "t3"],
+    )
+    await crud.get_or_create_user(201, name="Владелец", role="landlord", family_id=fam.id)
+    ll = WebAppUser(telegram_id=201, role="landlord", family_id=fam.id, name="Владелец")
+
+    monkeypatch.setattr(apt_router, "local_today", lambda: datetime.date(2026, 12, 6))
+    monkeypatch.setattr(config, "local_today", lambda: datetime.date(2026, 12, 6))
+
+    # Sewerage set in 2021 and never changed -> MUST stay in the active block at the top!
+    await apt_router.api_add_historical_tariffs(
+        apt.id, HistoricalTariffsBody(year=2021, month=1, tariffs={"sewerage": "1"}), user=ll
+    )
+    # 2024 archived electricity tariffs
+    await apt_router.api_add_historical_tariffs(
+        apt.id, HistoricalTariffsBody(year=2024, month=1, tariffs={"t1": "3.9", "t2": "3.9", "t3": "3.9"}), user=ll
+    )
+    # 2025 archived water & electricity tariffs
+    await apt_router.api_add_historical_tariffs(
+        apt.id,
+        HistoricalTariffsBody(year=2025, month=1, tariffs={"cold_water": "59.8", "hot_water": "59.8", "t1": "4.5"}),
+        user=ll,
+    )
+    # 2026 active tariffs for cold_water, hot_water, t1, t2, t3
+    await apt_router.api_add_historical_tariffs(
+        apt.id,
+        HistoricalTariffsBody(
+            year=2026,
+            month=1,
+            tariffs={"cold_water": "65", "hot_water": "68", "t1": "5.1", "t2": "4.2", "t3": "3.1"},
+        ),
+        user=ll,
+    )
+    # Future scheduled tariff for cold_water starting Jan 2027
+    await apt_router.api_add_historical_tariffs(
+        apt.id, HistoricalTariffsBody(year=2027, month=1, tariffs={"cold_water": "70"}), user=ll
+    )
+
+    hist = await apt_router.api_tariff_history(apt.id, user=ll)
+    items = hist["items"]
+
+    # First 6 entries MUST be all currently active tariffs (including 2021 sewerage!) in canonical order
+    active_slice = items[:6]
+    assert all(i["is_active"] is True and i["is_future"] is False for i in active_slice)
+    assert [(i["tariff_type"], i["effective_year"]) for i in active_slice] == [
+        ("cold_water", 2026),
+        ("hot_water", 2026),
+        ("sewerage", 2021),
+        ("t1", 2026),
+        ("t2", 2026),
+        ("t3", 2026),
+    ]
+    # Active 2026 cold_water has effective_to pointing to Jan 2027 future tariff
+    assert active_slice[0]["effective_to_year"] == 2027
+    assert active_slice[0]["effective_to_month"] == 1
+
+    # Next entry MUST be the scheduled 2027 future tariff
+    assert items[6]["tariff_type"] == "cold_water"
+    assert items[6]["effective_year"] == 2027
+    assert items[6]["is_future"] is True
+    assert items[6]["is_active"] is False
+
+    # Remaining entries MUST be archived tariffs sorted newest-first, then canonical resource order
+    archived_slice = items[7:]
+    assert all(i["is_active"] is False and i["is_future"] is False for i in archived_slice)
+    assert [(i["tariff_type"], i["effective_year"]) for i in archived_slice] == [
+        ("cold_water", 2025),
+        ("hot_water", 2025),
+        ("t1", 2025),
+        ("t1", 2024),
+        ("t2", 2024),
+        ("t3", 2024),
+    ]

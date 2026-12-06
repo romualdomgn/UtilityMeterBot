@@ -431,23 +431,53 @@ async def api_update_settings(
     return {"ok": True, "updated_tariffs": updated_tariffs}
 
 
+_TARIFF_DISPLAY_ORDER: dict[str, int] = {
+    mt: idx
+    for idx, mt in enumerate(
+        ("cold_water", "hot_water", "sewerage", "irrigation", "t", "t1", "t2", "t3", "gas")
+    )
+}
+
+
 @router.get("/api/apartments/{apt_id}/tariffs/history")
 async def api_tariff_history(apt_id: int, user: WebAppUser = Depends(get_current_user)):
     require_role(user, ("admin", "landlord"))
     if not await user_can_access_apartment(user.telegram_id, apt_id):
         raise HTTPException(403, "Нет доступа")
-    rows = await crud.get_tariff_history(apt_id, limit=200)
+    rows = await crud.get_tariff_history(apt_id, limit=500)
+    today = local_today()
 
-    # Compute effective_to per tariff_type: the start date of the next chronological tariff
+    # Compute effective_to, active status (as of today), and future status per tariff_type
     by_type: dict[str, list] = {}
     for r in rows:
         by_type.setdefault(r.tariff_type, []).append(r)
+
     effective_to_by_id: dict[int, datetime.date | None] = {}
+    active_ids: set[int] = set()
+    future_ids: set[int] = set()
+
     for grp in by_type.values():
         grp_asc = sorted(grp, key=lambda x: (x.effective_from, x.id))
+        latest_effective_rec = None
         for idx, rec in enumerate(grp_asc):
             next_rec = grp_asc[idx + 1] if idx + 1 < len(grp_asc) else None
             effective_to_by_id[rec.id] = next_rec.effective_from if next_rec else None
+            if rec.effective_from <= today:
+                latest_effective_rec = rec
+            else:
+                future_ids.add(rec.id)
+        if latest_effective_rec is not None:
+            active_ids.add(latest_effective_rec.id)
+
+    def _sort_key(r):
+        order_idx = _TARIFF_DISPLAY_ORDER.get(r.tariff_type, 99)
+        if r.id in active_ids:
+            return (0, order_idx, -r.effective_from.toordinal(), -r.id)
+        if r.id in future_ids:
+            return (1, r.effective_from.toordinal(), order_idx, -r.id)
+        return (2, -r.effective_from.toordinal(), order_idx, -r.id)
+
+    sorted_rows = sorted(rows, key=_sort_key)
 
     return {
         "items": [
@@ -456,6 +486,8 @@ async def api_tariff_history(apt_id: int, user: WebAppUser = Depends(get_current
                 "tariff_type": r.tariff_type,
                 "label": TARIFF_LABELS.get(r.tariff_type, r.tariff_type),
                 "rate": float(r.rate),
+                "is_active": r.id in active_ids,
+                "is_future": r.id in future_ids,
                 "effective_from": r.effective_from.strftime("%d.%m.%Y"),
                 "effective_from_iso": r.effective_from.isoformat(),
                 "effective_year": r.effective_from.year,
@@ -473,7 +505,7 @@ async def api_tariff_history(apt_id: int, user: WebAppUser = Depends(get_current
                 ),
                 "changed_by": r.changed_by,
             }
-            for r in rows
+            for r in sorted_rows
         ]
     }
 

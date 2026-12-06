@@ -3245,8 +3245,15 @@ function _formatTariffPeriod(item) {
   const fromStr = item.effective_year && item.effective_month
     ? `${MONTH_RU[item.effective_month]} ${item.effective_year}`
     : item.effective_from;
+  if (item.is_future) {
+    if (item.effective_to_year && item.effective_to_month) {
+      return `с ${fromStr} до ${MONTH_RU[item.effective_to_month]} ${item.effective_to_year} (запланирован)`;
+    }
+    return `с ${fromStr} (запланирован)`;
+  }
   if (item.effective_to_year && item.effective_to_month) {
-    return `с ${fromStr} до ${MONTH_RU[item.effective_to_month]} ${item.effective_to_year}`;
+    const rangeStr = `с ${fromStr} до ${MONTH_RU[item.effective_to_month]} ${item.effective_to_year}`;
+    return item.is_active ? `${rangeStr} — действует` : rangeStr;
   }
   return `с ${fromStr} — действует`;
 }
