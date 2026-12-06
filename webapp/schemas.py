@@ -57,6 +57,35 @@ class ApartmentSettingsBody(BaseModel):
     electricity_submission_day: int | None = None
     gas_submission_day: int | None = None
     tariffs: dict[str, str | float | int | None] = {}
+    tariff_effective_year: int | None = Field(default=None, ge=1900, le=2100)
+    tariff_effective_month: int | None = Field(default=None, ge=1, le=12)
+
+
+class HistoricalTariffsBody(BaseModel):
+    year: int = Field(ge=1900, le=2100)
+    month: int = Field(ge=1, le=12)
+    tariffs: dict[str, str | float | int | None]
+
+
+class TariffEntryUpdateBody(BaseModel):
+    year: int = Field(ge=1900, le=2100)
+    month: int = Field(ge=1, le=12)
+    rate: str | float | int
+
+
+class HistoricalReadingsBody(BaseModel):
+    year: int = Field(ge=1900, le=2100)
+    month: int = Field(ge=1, le=12)
+    cold_water: StrictReadingInt | None = None
+    hot_water: StrictReadingInt | None = None
+    irrigation: StrictReadingInt | None = None
+    t: StrictReadingInt | None = None
+    t1: StrictReadingInt | None = None
+    t2: StrictReadingInt | None = None
+    t3: StrictReadingInt | None = None
+    gas: StrictReadingInt | None = None
+    force_replace: bool = False
+    allow_chronology_override: bool = False
 
 
 class InitialReadingsBody(BaseModel):

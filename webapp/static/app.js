@@ -24,11 +24,35 @@ const state = {
 
 const ROLE_RU = { admin: "Администратор", landlord: "Владелец", tenant: "Наниматель", revoked: "Отозван" };
 const MONTH_RU = ["", "Янв", "Фев", "Мар", "Апр", "Май", "Июн", "Июл", "Авг", "Сен", "Окт", "Ноя", "Дек"];
+const MONTH_FULL_RU = [
+  "", "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
+  "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь",
+];
 const MONTH_FULL_RU_TO_NUM = {
   "Январь": 1, "Февраль": 2, "Март": 3, "Апрель": 4,
   "Май": 5, "Июнь": 6, "Июль": 7, "Август": 8,
   "Сентябрь": 9, "Октябрь": 10, "Ноябрь": 11, "Декабрь": 12,
 };
+
+function buildYearOptions(selectedYear, minYear = 2015, maxYear = null) {
+  const curY = new Date().getFullYear();
+  const topY = maxYear !== null ? maxYear : (curY + 1);
+  const startY = Math.min(minYear, selectedYear || curY);
+  const endY = Math.max(topY, selectedYear || curY);
+  const opts = [];
+  for (let y = endY; y >= startY; y--) {
+    opts.push(`<option value="${y}" ${y === selectedYear ? "selected" : ""}>${y}</option>`);
+  }
+  return opts.join("");
+}
+
+function buildMonthOptions(selectedMonth) {
+  const opts = [];
+  for (let m = 1; m <= 12; m++) {
+    opts.push(`<option value="${m}" ${m === selectedMonth ? "selected" : ""}>${MONTH_FULL_RU[m]}</option>`);
+  }
+  return opts.join("");
+}
 const VERIFY_INTERVALS = [
   { id: "6m", label: "Полгода" },
   { id: "3m", label: "3 месяца" },
@@ -1128,26 +1152,427 @@ function statisticsRowsHtml(billing, mode) {
   return rows.join("") + incompleteBanner;
 }
 
-async function openStatistics() {
-  const aptId = state.selectedAptId;
-  const apt = state.aptDetail?.apartment;
-  if (!aptId || !apt) return;
+function _extractResourceEntry(billing, resourceId) {
+  if (!billing) return null;
+  if (resourceId === "sewerage") return billing.sewerage || null;
+  return (billing.meters && billing.meters[resourceId]) || null;
+}
+
+function _formatDeltaBadge(prevVal, curVal, unit) {
+  if (prevVal === null || prevVal === undefined || curVal === null || curVal === undefined) {
+    return `<span class="stats-compare-delta flat">—</span>`;
+  }
+  const diff = curVal - prevVal;
+  if (diff === 0) {
+    return `<span class="stats-compare-delta flat">0 ${esc(unit)}</span>`;
+  }
+  const sign = diff > 0 ? "+" : "−";
+  const absDiff = Math.abs(diff);
+  const pct = prevVal > 0 ? ` (${sign}${Math.round((absDiff / prevVal) * 100)}%)` : "";
+  const cls = diff > 0 ? "up" : "down";
+  return `<span class="stats-compare-delta ${cls}">${sign}${fmtNum(absDiff)} ${esc(unit)}${pct}</span>`;
+}
+
+function renderYoYComparisonHtml(statsData, monthKey, mode) {
+  const [yStr, mStr] = String(monthKey || "").split("-");
+  const curY = Number(yStr) || statsData.current_year;
+  const curM = Number(mStr) || statsData.current_month;
+  const prevY = curY - 1;
+  const curKey = `${curY}-${curM}`;
+  const prevKey = `${prevY}-${curM}`;
+
+  const curBill = statsData.monthly?.[curKey] || null;
+  const prevBill = statsData.monthly?.[prevKey] || null;
+  const curTitle = `${MONTH_FULL_RU[curM] || curM} ${curY}`;
+  const prevTitle = `${MONTH_FULL_RU[curM] || curM} ${prevY}`;
+
+  if (!curBill && !prevBill) {
+    return `<p class="muted center">Нет данных для сравнения.</p>`;
+  }
+
+  const resources = statsData.available_resources || [];
+  const isIrrAfterCold = (curBill?.irrigation_mode || prevBill?.irrigation_mode || statsData.irrigation_mode) === "after_cold";
+  const rows = [];
+
+  for (const res of resources) {
+    const cm = _extractResourceEntry(curBill, res.id);
+    const pm = _extractResourceEntry(prevBill, res.id);
+    if (!cm && !pm) continue;
+
+    const isAfterColdIrr = res.id === "irrigation" && isIrrAfterCold;
+    const unit = mode === "cost" ? "₽" : (res.unit || "");
+
+    const getVal = (entry) => {
+      if (!entry || !entry.submitted || !entry.has_base) return null;
+      if (mode === "cost") {
+        if (isAfterColdIrr) return null;
+        if (entry.has_tariff === false) return null;
+        return entry.cost;
+      }
+      return entry.consumption;
+    };
+
+    const pVal = getVal(pm);
+    const cVal = getVal(cm);
+    const pTxt = isAfterColdIrr && mode === "cost"
+      ? "в ХВС"
+      : (pVal !== null ? `${fmtNum(pVal)} ${unit}` : "нет данных");
+    const cTxt = isAfterColdIrr && mode === "cost"
+      ? "в ХВС"
+      : (cVal !== null ? `${fmtNum(cVal)} ${unit}` : "нет данных");
+
+    rows.push(`
+      <div class="table-row">
+        <div>
+          <div class="bold">${esc(res.label)}</div>
+          <div class="small muted">${prevY}: ${esc(pTxt)} → ${curY}: <b>${esc(cTxt)}</b></div>
+        </div>
+        ${isAfterColdIrr && mode === "cost" ? `<span class="small muted">в ХВС</span>` : _formatDeltaBadge(pVal, cVal, unit)}
+      </div>`);
+  }
+
+  if (mode === "cost") {
+    const pTot = prevBill && Object.values(prevBill.meters || {}).some(m => m.submitted) ? prevBill.grand_total : null;
+    const cTot = curBill && Object.values(curBill.meters || {}).some(m => m.submitted) ? curBill.grand_total : null;
+    rows.push(`
+      <div class="table-row stats-total-row">
+        <div>
+          <div class="bold">💰 Итого</div>
+          <div class="small muted">${prevY}: ${pTot !== null ? `${fmtNum(pTot)} ₽` : "нет данных"} → ${curY}: <b>${cTot !== null ? `${fmtNum(cTot)} ₽` : "нет данных"}</b></div>
+        </div>
+        ${_formatDeltaBadge(pTot, cTot, "₽")}
+      </div>`);
+  }
+
+  const noPrevHint = !prevBill
+    ? `<div class="incomplete-banner">ℹ️ За ${esc(prevTitle)} показания не внесены. Вы можете добавить их через «🌆 Недвижимость → 📏 Начальные показания → 📜 История показаний».</div>`
+    : "";
+
+  return `
+    <div class="small muted">Сравнение: <b>${esc(curTitle)}</b> с <b>${esc(prevTitle)}</b></div>
+    <div class="mt-8">${rows.join("") || '<p class="muted center">Нет данных для сравнения.</p>'}</div>
+    ${noPrevHint}
+  `;
+}
+
+function renderResourceSeriesHtml(statsData, resourceId, scope, selectedYear, mode) {
+  const resMeta = (statsData.available_resources || []).find(r => r.id === resourceId);
+  if (!resMeta) {
+    return `<p class="muted center">Нет подключённых ресурсов для отображения.</p>`;
+  }
+
+  const isIrrAfterCold = resourceId === "irrigation" && statsData.irrigation_mode === "after_cold";
+  const entries = [];
+
+  if (scope === "year") {
+    for (let m = 1; m <= 12; m++) {
+      const key = `${selectedYear}-${m}`;
+      const bill = statsData.monthly?.[key] || null;
+      const rec = _extractResourceEntry(bill, resourceId);
+      entries.push({
+        label: MONTH_FULL_RU[m],
+        year: selectedYear,
+        month: m,
+        rec,
+        hasBill: Boolean(bill),
+      });
+    }
+  } else {
+    // "all": chronological ascending across all observed months
+    const ascMonths = (statsData.months || []).slice().sort((a, b) => (a.year - b.year) || (a.month - b.month));
+    for (const item of ascMonths) {
+      const key = `${item.year}-${item.month}`;
+      const bill = statsData.monthly?.[key] || null;
+      const rec = _extractResourceEntry(bill, resourceId);
+      entries.push({
+        label: `${MONTH_RU[item.month]} ${item.year}`,
+        year: item.year,
+        month: item.month,
+        rec,
+        hasBill: Boolean(bill),
+      });
+    }
+  }
+
+  const unit = mode === "cost" ? "₽" : (resMeta.unit || "");
+  let maxVal = 0;
+  let totalUnits = 0;
+  let totalCost = 0;
+  let submittedCount = 0;
+
+  for (const e of entries) {
+    const r = e.rec;
+    if (r && r.submitted && r.has_base) {
+      submittedCount++;
+      totalUnits += (r.consumption || 0);
+      if (!isIrrAfterCold && r.has_tariff !== false) {
+        totalCost += (r.cost || 0);
+      }
+      const v = mode === "cost"
+        ? (!isIrrAfterCold && r.has_tariff !== false ? (r.cost || 0) : 0)
+        : (r.consumption || 0);
+      if (v > maxVal) maxVal = v;
+    }
+  }
+
+  const rowsHtml = entries.map(e => {
+    const r = e.rec;
+    let rightHtml = `<span class="small muted">—</span>`;
+    let subline = "Нет данных";
+    let barVal = 0;
+
+    if (r && r.submitted) {
+      if (!r.has_base) {
+        subline = "Нет начального показания";
+      } else if (mode === "cost") {
+        if (isIrrAfterCold) {
+          subline = `расход ${fmtNum(r.consumption)} ${resMeta.unit}, по тарифу ХВС`;
+          rightHtml = `<span class="small muted">в ХВС</span>`;
+        } else if (r.has_tariff === false) {
+          subline = `расход ${fmtNum(r.consumption)} ${resMeta.unit} · тариф не задан`;
+          rightHtml = `<span class="small muted">—</span>`;
+        } else {
+          const tfPart = r.tariff !== null && r.tariff !== undefined ? `тариф ${fmtNum(r.tariff)} ₽` : "";
+          subline = [`расход ${fmtNum(r.consumption)} ${resMeta.unit}`, tfPart].filter(Boolean).join(" · ");
+          rightHtml = `<div class="bold">${fmtNum(r.cost)} ₽</div>`;
+          barVal = r.cost || 0;
+        }
+      } else {
+        const tfPart = !isIrrAfterCold && r.tariff !== null && r.tariff !== undefined
+          ? `тариф ${fmtNum(r.tariff)} ₽`
+          : (isIrrAfterCold ? "вычет из водоотведения" : "");
+        const costPart = !isIrrAfterCold && r.has_tariff !== false ? `${fmtNum(r.cost)} ₽` : "";
+        subline = [tfPart, costPart].filter(Boolean).join(" · ") || "Подано";
+        rightHtml = `<div class="bold">${fmtNum(r.consumption)} ${esc(resMeta.unit)}</div>`;
+        barVal = r.consumption || 0;
+      }
+    }
+
+    const barPct = maxVal > 0 && barVal > 0 ? Math.max(4, Math.round((barVal / maxVal) * 100)) : 0;
+    const barHtml = barPct > 0
+      ? `<div class="stats-bar-wrap"><div class="stats-bar-fill" style="width:${barPct}%"></div></div>`
+      : "";
+
+    return `
+      <div class="table-row">
+        <div style="flex:1;min-width:0">
+          <div class="bold">${esc(e.label)}</div>
+          <div class="small muted">${esc(subline)}</div>
+          ${barHtml}
+        </div>
+        <div style="margin-left:8px;text-align:right">${rightHtml}</div>
+      </div>`;
+  }).join("");
+
+  const totalTitle = scope === "year" ? `Итого за ${selectedYear} год` : "Итого за весь период";
+  const totalValue = mode === "cost"
+    ? (isIrrAfterCold ? "в ХВС" : `${fmtNum(totalCost)} ₽`)
+    : `${fmtNum(totalUnits)} ${resMeta.unit}`;
+  const totalSub = mode === "cost"
+    ? `Расход: ${fmtNum(totalUnits)} ${resMeta.unit} · месяцев с данными: ${submittedCount}`
+    : (!isIrrAfterCold ? `Стоимость: ${fmtNum(totalCost)} ₽ · месяцев с данными: ${submittedCount}` : `Месяцев с данными: ${submittedCount}`);
+
+  return `
+    <div class="stats-scroll-box">${rowsHtml || '<p class="muted center">Нет данных.</p>'}</div>
+    <div class="table-row stats-total-row">
+      <div>
+        <div class="bold">${esc(totalTitle)}</div>
+        <div class="small muted">${esc(totalSub)}</div>
+      </div>
+      <div class="bold">${esc(totalValue)}</div>
+    </div>
+  `;
+}
+
+async function openStatisticsCompareModal(aptId, initialMonthKey = "", initialMode = "volume") {
+  const aptObj = state.apartments.find(a => a.id === aptId) || state.aptDetail?.apartment;
+  if (!aptId) return;
 
   haptic("light");
   const openSeq = ++state.statsReqSeq;
-  const billingCache = new Map();
+  let activeScope = "yoy"; // "yoy" | "year" | "all"
+  let activeMode = initialMode === "cost" ? "cost" : "volume";
+
+  openModal(`📊 Сравнение — ${propShort(aptObj)}`, `
+    <div id="stats-compare-body">
+      <div class="stats-loading-inline">
+        <span class="spinner"></span>
+        <span>Загружаю аналитику...</span>
+      </div>
+    </div>
+  `, [
+    {
+      label: "← Назад к статистике",
+      cls: "btn-secondary",
+      onClick: () => {
+        closeModal(true);
+        openStatistics(aptId);
+        return false;
+      },
+    },
+    { label: "Закрыть", cls: "btn-secondary" },
+  ], { stackActions: true });
+
+  try {
+    const statsData = await api(`/api/apartments/${aptId}/statistics`);
+    if (openSeq !== state.statsReqSeq) return;
+    const container = document.getElementById("stats-compare-body");
+    if (!container) return;
+
+    const months = statsData.months || [];
+    const defaultCurKey = `${statsData.current_year}-${statsData.current_month}`;
+    let activeMonthKey = initialMonthKey && statsData.monthly?.[initialMonthKey]
+      ? initialMonthKey
+      : (months.length ? `${months[0].year}-${months[0].month}` : defaultCurKey);
+    const years = statsData.available_years?.length ? statsData.available_years : [statsData.current_year];
+    let activeYear = years[0];
+    const resources = statsData.available_resources || [];
+    let activeResource = resources[0]?.id || "";
+
+    const monthOptsHtml = months.map(m => {
+      const k = `${m.year}-${m.month}`;
+      return `<option value="${k}" ${k === activeMonthKey ? "selected" : ""}>${MONTH_FULL_RU[m.month]} ${m.year}</option>`;
+    }).join("");
+    const yearOptsHtml = years.map(y =>
+      `<option value="${y}" ${y === activeYear ? "selected" : ""}>${y} год</option>`
+    ).join("");
+    const resourceOptsHtml = resources.map(r =>
+      `<option value="${r.id}" ${r.id === activeResource ? "selected" : ""}>${esc(r.label)}</option>`
+    ).join("");
+
+    container.innerHTML = `
+      <div class="subtabs" id="stats-scope-tabs">
+        <button type="button" class="subtab active" data-scope="yoy">📅 Год к году</button>
+        <button type="button" class="subtab" data-scope="year">📆 За год</button>
+        <button type="button" class="subtab" data-scope="all">📈 Все данные</button>
+      </div>
+      <div class="subtabs" id="stats-cmp-mode-tabs">
+        <button type="button" class="subtab ${activeMode === "volume" ? "active" : ""}" data-cmp-mode="volume">📏 В единицах</button>
+        <button type="button" class="subtab ${activeMode === "cost" ? "active" : ""}" data-cmp-mode="cost">💰 В рублях</button>
+      </div>
+      <div id="stats-cmp-month-wrap" class="field">
+        <label for="stats-cmp-month">Месяц (сравнение с прошлым годом)</label>
+        <select id="stats-cmp-month">${monthOptsHtml}</select>
+      </div>
+      <div id="stats-cmp-resource-wrap" class="field hidden">
+        <label for="stats-cmp-resource">Вид ресурса</label>
+        <select id="stats-cmp-resource">${resourceOptsHtml}</select>
+      </div>
+      <div id="stats-cmp-year-wrap" class="field hidden">
+        <label for="stats-cmp-year">Год (Январь — Декабрь)</label>
+        <select id="stats-cmp-year">${yearOptsHtml}</select>
+      </div>
+      <div id="stats-compare-content" class="mt-8"></div>
+    `;
+
+    const renderCompareContent = () => {
+      const monthWrap = document.getElementById("stats-cmp-month-wrap");
+      const resWrap = document.getElementById("stats-cmp-resource-wrap");
+      const yearWrap = document.getElementById("stats-cmp-year-wrap");
+      const out = document.getElementById("stats-compare-content");
+      if (!out) return;
+
+      monthWrap?.classList.toggle("hidden", activeScope !== "yoy");
+      resWrap?.classList.toggle("hidden", activeScope === "yoy");
+      yearWrap?.classList.toggle("hidden", activeScope !== "year");
+
+      if (activeScope === "yoy") {
+        out.innerHTML = renderYoYComparisonHtml(statsData, activeMonthKey, activeMode);
+      } else {
+        out.innerHTML = renderResourceSeriesHtml(statsData, activeResource, activeScope, activeYear, activeMode);
+      }
+    };
+
+    document.querySelectorAll("#stats-scope-tabs [data-scope]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const next = btn.dataset.scope;
+        if (!next || next === activeScope) return;
+        haptic("light");
+        activeScope = next;
+        document.querySelectorAll("#stats-scope-tabs [data-scope]").forEach(b => b.classList.toggle("active", b === btn));
+        renderCompareContent();
+      });
+    });
+
+    document.querySelectorAll("#stats-cmp-mode-tabs [data-cmp-mode]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const next = btn.dataset.cmpMode;
+        if (!next || next === activeMode) return;
+        haptic("light");
+        activeMode = next;
+        document.querySelectorAll("#stats-cmp-mode-tabs [data-cmp-mode]").forEach(b => b.classList.toggle("active", b === btn));
+        renderCompareContent();
+      });
+    });
+
+    document.getElementById("stats-cmp-month")?.addEventListener("change", (e) => {
+      activeMonthKey = e.target.value;
+      renderCompareContent();
+    });
+    document.getElementById("stats-cmp-resource")?.addEventListener("change", (e) => {
+      activeResource = e.target.value;
+      renderCompareContent();
+    });
+    document.getElementById("stats-cmp-year")?.addEventListener("change", (e) => {
+      activeYear = Number(e.target.value);
+      renderCompareContent();
+    });
+
+    renderCompareContent();
+  } catch (err) {
+    if (openSeq !== state.statsReqSeq) return;
+    const container = document.getElementById("stats-compare-body");
+    if (container) {
+      container.innerHTML = `<p class="small muted center">⚠️ ${esc(err.message || "Не удалось загрузить сравнение")}</p>`;
+    }
+    showToast("❌ " + (err.message || "Не удалось загрузить сравнение"), "error");
+  }
+}
+
+async function openStatistics(overrideAptId = null) {
+  let activeAptId = overrideAptId || state.selectedAptId;
+  const initialApt = state.apartments.find(a => a.id === activeAptId) || state.aptDetail?.apartment;
+  if (!activeAptId || !initialApt) return;
+
+  haptic("light");
+  const openSeq = ++state.statsReqSeq;
+  const canPickProperty = state.user?.role !== "tenant" && state.apartments.length > 0;
   let currentMode = "volume";
   let currentMonthKey = "";
+  let aptLoadSeq = 0;
   let monthReqSeq = 0;
+  let billingCache = new Map();
 
-  openModal(`📈 Статистика — ${propShort(apt)}`, `
+  const aptPickerHtml = canPickProperty
+    ? `
+      <div class="field">
+        <label for="stats-apt">Объект недвижимости</label>
+        <select id="stats-apt">
+          ${state.apartments.map(a => `<option value="${a.id}" ${a.id === activeAptId ? "selected" : ""}>${esc(propIcon(a))} ${esc(propShort(a))}</option>`).join("")}
+        </select>
+      </div>`
+    : "";
+
+  openModal(`📈 Статистика — ${propShort(initialApt)}`, `
+    ${aptPickerHtml}
     <div id="stats-modal-body">
       <div class="stats-loading-inline">
         <span class="spinner"></span>
         <span>Загружаю статистику...</span>
       </div>
     </div>
-  `, [{ label: "Закрыть", cls: "btn-secondary" }]);
+  `, [
+    {
+      id: "btn-stats-compare",
+      label: "📊 Сравнить с предыдущим периодом",
+      onClick: () => {
+        closeModal(true);
+        openStatisticsCompareModal(activeAptId, currentMonthKey, currentMode);
+        return false;
+      },
+    },
+    { label: "Закрыть", cls: "btn-secondary" },
+  ], { stackActions: true });
 
   const renderRowsFromCache = () => {
     const periodEl = document.getElementById("stats-period");
@@ -1159,117 +1584,143 @@ async function openStatistics() {
     rowsEl.innerHTML = statisticsRowsHtml(billing, currentMode);
   };
 
-  try {
-    const data = await api(`/api/apartments/${aptId}/history`);
-    if (openSeq !== state.statsReqSeq || aptId !== state.selectedAptId) return;
-    const container = document.getElementById("stats-modal-body");
-    if (!container) return;
+  const loadForApartment = async (targetAptId) => {
+    activeAptId = targetAptId;
+    const curAptObj = state.apartments.find(a => a.id === targetAptId) || initialApt;
+    const titleEl = document.getElementById("modal-title");
+    if (titleEl && curAptObj) titleEl.textContent = `📈 Статистика — ${propShort(curAptObj)}`;
 
-    const rawMonths = Array.isArray(data.months) ? data.months : [];
-    const curPeriod = parsePeriodLabelYearMonth(data.billing?.period_label);
-    const monthsList = [];
-
-    if (curPeriod) {
-      const curKey = `${curPeriod.year}-${curPeriod.month}`;
-      if (data.billing) billingCache.set(curKey, data.billing);
-      const hasCurInRaw = rawMonths.some(m => m.year === curPeriod.year && m.month === curPeriod.month);
-      if (!hasCurInRaw) {
-        monthsList.push({ year: curPeriod.year, month: curPeriod.month, label: `${MONTH_RU[curPeriod.month]} ${curPeriod.year} (текущий)` });
-      }
-    } else if (data.billing) {
-      billingCache.set("", data.billing);
-    }
-
-    for (const m of rawMonths) {
-      monthsList.push({
-        year: m.year,
-        month: m.month,
-        label: `${MONTH_RU[m.month]} ${m.year}`,
-      });
-    }
-
-    if (!monthsList.length) {
-      monthsList.push({ year: null, month: null, label: data.billing?.period_label || "Текущий месяц" });
-      if (data.billing) billingCache.set("", data.billing);
-    }
-
-    currentMonthKey = monthsList[0].year ? `${monthsList[0].year}-${monthsList[0].month}` : "";
-    const monthOptionsHtml = monthsList.map(m => {
-      const key = m.year ? `${m.year}-${m.month}` : "";
-      return `<option value="${key}" ${key === currentMonthKey ? "selected" : ""}>${esc(m.label)}</option>`;
-    }).join("");
-
-    container.innerHTML = `
-      <div class="field">
-        <label for="stats-month">Месяц</label>
-        <select id="stats-month">${monthOptionsHtml}</select>
-      </div>
-      <div class="subtabs" id="stats-mode-tabs">
-        <button type="button" class="subtab active" data-stats-mode="volume">📏 В единицах</button>
-        <button type="button" class="subtab" data-stats-mode="cost">💰 В рублях</button>
-      </div>
-      <div id="stats-period" class="small muted"></div>
-      <div id="stats-rows" class="mt-8"></div>
-    `;
-
-    const loadMonthBilling = async (key) => {
-      currentMonthKey = key;
-      if (billingCache.has(key)) {
-        renderRowsFromCache();
-        return;
-      }
-      const reqId = ++monthReqSeq;
-      const rowsEl = document.getElementById("stats-rows");
-      if (rowsEl) {
-        rowsEl.innerHTML = `
-          <div class="stats-loading-inline">
-            <span class="spinner"></span>
-            <span>Загружаю данные за месяц...</span>
-          </div>`;
-      }
-      try {
-        const [year, month] = key.split("-");
-        const resp = await api(`/api/apartments/${aptId}/history?year=${year}&month=${month}`);
-        if (openSeq !== state.statsReqSeq || reqId !== monthReqSeq || key !== currentMonthKey) return;
-        billingCache.set(key, resp.billing);
-        renderRowsFromCache();
-      } catch (err) {
-        if (openSeq !== state.statsReqSeq || reqId !== monthReqSeq) return;
-        showToast("❌ " + (err.message || "Не удалось загрузить статистику"), "error");
-        const curRowsEl = document.getElementById("stats-rows");
-        if (curRowsEl) {
-          curRowsEl.innerHTML = `<p class="small muted center">⚠️ ${esc(err.message || "Ошибка загрузки")}</p>`;
-        }
-      }
-    };
-
-    document.getElementById("stats-month")?.addEventListener("change", (e) => {
-      haptic("light");
-      loadMonthBilling(e.target.value);
-    });
-
-    document.querySelectorAll("#stats-mode-tabs [data-stats-mode]").forEach(btn => {
-      btn.addEventListener("click", () => {
-        const nextMode = btn.dataset.statsMode;
-        if (!nextMode || nextMode === currentMode) return;
-        haptic("light");
-        currentMode = nextMode;
-        document.querySelectorAll("#stats-mode-tabs [data-stats-mode]").forEach(b => {
-          b.classList.toggle("active", b === btn);
-        });
-        renderRowsFromCache();
-      });
-    });
-
-    await loadMonthBilling(currentMonthKey);
-  } catch (err) {
-    if (openSeq !== state.statsReqSeq) return;
+    const myAptSeq = ++aptLoadSeq;
+    billingCache = new Map();
     const container = document.getElementById("stats-modal-body");
     if (container) {
-      container.innerHTML = `<p class="small muted center">⚠️ ${esc(err.message || "Не удалось загрузить статистику")}</p>`;
+      container.innerHTML = `
+        <div class="stats-loading-inline">
+          <span class="spinner"></span>
+          <span>Загружаю статистику...</span>
+        </div>`;
     }
-    showToast("❌ " + (err.message || "Не удалось загрузить статистику"), "error");
-  }
+
+    try {
+      const data = await api(`/api/apartments/${targetAptId}/history`);
+      if (openSeq !== state.statsReqSeq || myAptSeq !== aptLoadSeq) return;
+      const box = document.getElementById("stats-modal-body");
+      if (!box) return;
+
+      const rawMonths = Array.isArray(data.months) ? data.months : [];
+      const curPeriod = parsePeriodLabelYearMonth(data.billing?.period_label);
+      const monthsList = [];
+
+      if (curPeriod) {
+        const curKey = `${curPeriod.year}-${curPeriod.month}`;
+        if (data.billing) billingCache.set(curKey, data.billing);
+        const hasCurInRaw = rawMonths.some(m => m.year === curPeriod.year && m.month === curPeriod.month);
+        if (!hasCurInRaw) {
+          monthsList.push({ year: curPeriod.year, month: curPeriod.month, label: `${MONTH_RU[curPeriod.month]} ${curPeriod.year} (текущий)` });
+        }
+      } else if (data.billing) {
+        billingCache.set("", data.billing);
+      }
+
+      for (const m of rawMonths) {
+        monthsList.push({
+          year: m.year,
+          month: m.month,
+          label: `${MONTH_RU[m.month]} ${m.year}`,
+        });
+      }
+
+      if (!monthsList.length) {
+        monthsList.push({ year: null, month: null, label: data.billing?.period_label || "Текущий месяц" });
+        if (data.billing) billingCache.set("", data.billing);
+      }
+
+      currentMonthKey = monthsList[0].year ? `${monthsList[0].year}-${monthsList[0].month}` : "";
+      const monthOptionsHtml = monthsList.map(m => {
+        const key = m.year ? `${m.year}-${m.month}` : "";
+        return `<option value="${key}" ${key === currentMonthKey ? "selected" : ""}>${esc(m.label)}</option>`;
+      }).join("");
+
+      box.innerHTML = `
+        <div class="field">
+          <label for="stats-month">Месяц</label>
+          <select id="stats-month">${monthOptionsHtml}</select>
+        </div>
+        <div class="subtabs" id="stats-mode-tabs">
+          <button type="button" class="subtab ${currentMode === "volume" ? "active" : ""}" data-stats-mode="volume">📏 В единицах</button>
+          <button type="button" class="subtab ${currentMode === "cost" ? "active" : ""}" data-stats-mode="cost">💰 В рублях</button>
+        </div>
+        <div id="stats-period" class="small muted"></div>
+        <div id="stats-rows" class="mt-8"></div>
+      `;
+
+      const loadMonthBilling = async (key) => {
+        currentMonthKey = key;
+        if (billingCache.has(key)) {
+          renderRowsFromCache();
+          return;
+        }
+        const reqId = ++monthReqSeq;
+        const rowsEl = document.getElementById("stats-rows");
+        if (rowsEl) {
+          rowsEl.innerHTML = `
+            <div class="stats-loading-inline">
+              <span class="spinner"></span>
+              <span>Загружаю данные за месяц...</span>
+            </div>`;
+        }
+        try {
+          const [year, month] = key.split("-");
+          const resp = await api(`/api/apartments/${targetAptId}/history?year=${year}&month=${month}`);
+          if (openSeq !== state.statsReqSeq || myAptSeq !== aptLoadSeq || reqId !== monthReqSeq || key !== currentMonthKey) return;
+          billingCache.set(key, resp.billing);
+          renderRowsFromCache();
+        } catch (err) {
+          if (openSeq !== state.statsReqSeq || myAptSeq !== aptLoadSeq || reqId !== monthReqSeq) return;
+          showToast("❌ " + (err.message || "Не удалось загрузить статистику"), "error");
+          const curRowsEl = document.getElementById("stats-rows");
+          if (curRowsEl) {
+            curRowsEl.innerHTML = `<p class="small muted center">⚠️ ${esc(err.message || "Ошибка загрузки")}</p>`;
+          }
+        }
+      };
+
+      document.getElementById("stats-month")?.addEventListener("change", (e) => {
+        haptic("light");
+        loadMonthBilling(e.target.value);
+      });
+
+      document.querySelectorAll("#stats-mode-tabs [data-stats-mode]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const nextMode = btn.dataset.statsMode;
+          if (!nextMode || nextMode === currentMode) return;
+          haptic("light");
+          currentMode = nextMode;
+          document.querySelectorAll("#stats-mode-tabs [data-stats-mode]").forEach(b => {
+            b.classList.toggle("active", b === btn);
+          });
+          renderRowsFromCache();
+        });
+      });
+
+      await loadMonthBilling(currentMonthKey);
+    } catch (err) {
+      if (openSeq !== state.statsReqSeq || myAptSeq !== aptLoadSeq) return;
+      const box = document.getElementById("stats-modal-body");
+      if (box) {
+        box.innerHTML = `<p class="small muted center">⚠️ ${esc(err.message || "Не удалось загрузить статистику")}</p>`;
+      }
+      showToast("❌ " + (err.message || "Не удалось загрузить статистику"), "error");
+    }
+  };
+
+  document.getElementById("stats-apt")?.addEventListener("change", (e) => {
+    haptic("light");
+    const nextId = Number(e.target.value);
+    if (nextId) loadForApartment(nextId);
+  });
+
+  await loadForApartment(activeAptId);
 }
 
 function renderDashboard(root) {
@@ -1400,7 +1851,7 @@ function renderDashboard(root) {
     };
   });
 
-  document.getElementById("open-statistics")?.addEventListener("click", openStatistics);
+  document.getElementById("open-statistics")?.addEventListener("click", () => openStatistics());
   document.getElementById("quick-water")?.addEventListener("click", () => { state.activeTab = "submit"; state.submitSubtab = "water"; renderTab(); });
   document.getElementById("quick-elec")?.addEventListener("click", () => { state.activeTab = "submit"; state.submitSubtab = "electricity"; renderTab(); });
   document.getElementById("quick-gas")?.addEventListener("click", () => { state.activeTab = "submit"; state.submitSubtab = "gas"; renderTab(); });
@@ -1851,18 +2302,22 @@ async function renderHistory(root, renderSeq = state.tabRenderSeq) {
       return `<option value="${key}" ${state.historyMonth === key ? "selected" : ""}>${MONTH_RU[m.month]} ${m.year}</option>`;
     }).join("");
 
+  const isTenantHist = state.user.role === "tenant";
   const listHtml = data.readings.length
-    ? data.readings.map(r => `
+    ? data.readings.map(r => {
+        const metaLine = (!isTenantHist && r.submitted_by !== undefined && r.submitted_by !== null)
+          ? `#${r.id} · ${esc(r.reading_date)} · ID ${r.submitted_by}`
+          : `#${r.id} · ${esc(r.reading_date)}`;
+        return `
         <div class="table-row">
           <div>
             <div class="bold">${esc(r.meter_type === "t" ? "⚡ Электричество" : r.label)}: ${fmtNum(r.value)} ${esc(r.unit)}${r.is_replacement_init ? ' <span class="pill">новый счётчик</span>' : ""}</div>
-            <div class="small muted">#${r.id} · ${esc(r.reading_date)} · ID ${r.submitted_by}</div>
+            <div class="small muted">${metaLine}</div>
           </div>
           ${canEdit && !r.is_replacement_init ? `<button class="btn btn-secondary btn-sm edit-reading-btn" data-id="${r.id}" data-val="${r.value}" data-lbl="${esc(r.label)}">✏️</button>` : ""}
-        </div>`).join("")
+        </div>`;
+      }).join("")
     : `<p class="muted center">Показаний за выбранный период нет.</p>`;
-
-  const isTenantHist = state.user.role === "tenant";
   const billParts = [];
   if (isTenantHist) {
     if (Object.keys(data.billing.meters).some(k => k === "cold_water" || k === "hot_water")) {
@@ -2786,9 +3241,339 @@ function openSubmissionDaysModal(aptId) {
   });
 }
 
+function _formatTariffPeriod(item) {
+  const fromStr = item.effective_year && item.effective_month
+    ? `${MONTH_RU[item.effective_month]} ${item.effective_year}`
+    : item.effective_from;
+  if (item.effective_to_year && item.effective_to_month) {
+    return `с ${fromStr} до ${MONTH_RU[item.effective_to_month]} ${item.effective_to_year}`;
+  }
+  return `с ${fromStr} — действует`;
+}
+
+function openAddHistoricalTariffModal(aptId) {
+  const apt = state.aptDetail?.apartment;
+  if (!apt || apt.id !== aptId) return;
+
+  const checked = new Set(getEnabledMeters(apt));
+  const hasDomW = checked.has("cold_water") || checked.has("hot_water");
+  const isIrrAfterCold = (apt.irrigation_mode || "parallel") === "after_cold";
+
+  const now = new Date();
+  const prevMonthDate = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+  const defYear = prevMonthDate.getFullYear();
+  const defMonth = prevMonthDate.getMonth() + 1;
+
+  const fields = [];
+  for (const m of METER_META.filter(x => x.id === "cold_water" || x.id === "hot_water")) {
+    if (checked.has(m.id)) {
+      fields.push(`<div class="field"><label>${esc(m.tariffLabel)}</label><input type="text" inputmode="decimal" id="ht-${m.id}" placeholder="Не изменять" /></div>`);
+    }
+  }
+  if (hasDomW) {
+    fields.push(`<div class="field"><label>🚰 Водоотведение (руб/м³)</label><input type="text" inputmode="decimal" id="ht-sewerage" placeholder="Не изменять" /></div>`);
+  }
+  if (checked.has("irrigation") && !isIrrAfterCold) {
+    const m = METER_META.find(x => x.id === "irrigation");
+    fields.push(`<div class="field"><label>${esc(m.tariffLabel)}</label><input type="text" inputmode="decimal" id="ht-${m.id}" placeholder="Не изменять" /></div>`);
+  }
+  for (const m of METER_META.filter(x => x.group !== "water")) {
+    if (checked.has(m.id)) {
+      fields.push(`<div class="field"><label>${esc(m.tariffLabel)}</label><input type="text" inputmode="decimal" id="ht-${m.id}" placeholder="Не изменять" /></div>`);
+    }
+  }
+
+  const bodyHtml = `
+    <p class="small muted">Укажите месяц и год начала действия тарифа за прошлый период. Окончанием его действия автоматически станет дата начала следующего тарифа по этому ресурсу.</p>
+    <div class="field mt-8">
+      <label>📅 Начало действия тарифа</label>
+      <div class="month-year-grid">
+        <select id="ht-month">${buildMonthOptions(defMonth)}</select>
+        <select id="ht-year">${buildYearOptions(defYear, 2010, now.getFullYear())}</select>
+      </div>
+    </div>
+    <div class="grid-2">${fields.join("") || '<p class="small muted">Нет подключённых счётчиков.</p>'}</div>
+  `;
+
+  openModal(`➕ Тариф за прошлый период — ${propShort(apt)}`, bodyHtml, [
+    {
+      id: "modal-save-hist-tariffs",
+      label: "💾 Сохранить",
+      disabled: true,
+      onClick: async () => {
+        const year = Number(document.getElementById("ht-year")?.value);
+        const month = Number(document.getElementById("ht-month")?.value);
+        const tariffsPayload = {};
+        for (const m of METER_META) {
+          const el = document.getElementById(`ht-${m.id}`);
+          if (!el) continue;
+          const val = el.value.trim();
+          if (val) tariffsPayload[m.id] = val;
+        }
+        const sewEl = document.getElementById("ht-sewerage");
+        if (sewEl && sewEl.value.trim()) {
+          tariffsPayload.sewerage = sewEl.value.trim();
+        }
+        if (!Object.keys(tariffsPayload).length) {
+          showToast("Введите хотя бы один тариф", "error");
+          return false;
+        }
+        try {
+          await api(`/api/apartments/${aptId}/tariffs/history`, {
+            method: "POST",
+            body: { year, month, tariffs: tariffsPayload },
+          });
+          showToast("✅ Исторический тариф сохранён");
+          await loadApartmentDetail(aptId);
+          closeModal(true);
+          openTariffHistoryModal(aptId);
+          return false;
+        } catch (err) {
+          showToast("❌ " + err.message, "error");
+          return false;
+        }
+      },
+    },
+    {
+      label: "← Назад к истории",
+      cls: "btn-secondary",
+      onClick: () => {
+        closeModal(true);
+        openTariffHistoryModal(aptId);
+        return false;
+      },
+    },
+  ]);
+
+  const saveBtn = document.getElementById("modal-save-hist-tariffs");
+  const updateReady = () => {
+    let anyFilled = Boolean((document.getElementById("ht-sewerage")?.value || "").trim());
+    if (!anyFilled) {
+      for (const m of METER_META) {
+        if ((document.getElementById(`ht-${m.id}`)?.value || "").trim()) {
+          anyFilled = true;
+          break;
+        }
+      }
+    }
+    if (saveBtn) saveBtn.disabled = !anyFilled;
+  };
+  ["ht-sewerage", ...METER_META.map(m => `ht-${m.id}`)].forEach(id => {
+    document.getElementById(id)?.addEventListener("input", updateReady);
+  });
+}
+
+function openEditTariffEntryModal(aptId, item) {
+  const apt = state.aptDetail?.apartment;
+  if (!apt || apt.id !== aptId || !item) return;
+
+  const now = new Date();
+  const initYear = Number(item.effective_year) || now.getFullYear();
+  const initMonth = Number(item.effective_month) || (now.getMonth() + 1);
+  const initRateStr = String(item.rate ?? "");
+
+  const bodyHtml = `
+    <p class="small muted">Ресурс: <b>${esc(item.label)}</b></p>
+    <div class="field mt-8">
+      <label>📅 Начало действия тарифа</label>
+      <div class="month-year-grid">
+        <select id="et-eff-month">${buildMonthOptions(initMonth)}</select>
+        <select id="et-eff-year">${buildYearOptions(initYear, 2010, now.getFullYear() + 1)}</select>
+      </div>
+    </div>
+    <div class="field" style="margin-bottom:0">
+      <label>💰 Тариф (руб)</label>
+      <input type="text" inputmode="decimal" id="et-rate" value="${esc(initRateStr)}" placeholder="Введите ставку" />
+    </div>
+  `;
+
+  const readSnap = () => JSON.stringify({
+    m: String(document.getElementById("et-eff-month")?.value || ""),
+    y: String(document.getElementById("et-eff-year")?.value || ""),
+    r: (document.getElementById("et-rate")?.value || "").trim().replace(",", "."),
+  });
+
+  openModal("✏️ Редактировать тариф", bodyHtml, [
+    {
+      id: "modal-save-edit-tariff",
+      label: "💾 Сохранить",
+      disabled: true,
+      onClick: async () => {
+        const rateVal = (document.getElementById("et-rate")?.value || "").trim();
+        if (!rateVal) {
+          showToast("Введите значение тарифа", "error");
+          return false;
+        }
+        const year = Number(document.getElementById("et-eff-year")?.value);
+        const month = Number(document.getElementById("et-eff-month")?.value);
+        try {
+          await api(`/api/apartments/${aptId}/tariffs/history/${item.id}`, {
+            method: "PUT",
+            body: { year, month, rate: rateVal },
+          });
+          showToast("✅ Тариф обновлён");
+          await loadApartmentDetail(aptId);
+          closeModal(true);
+          openTariffHistoryModal(aptId, true);
+          return false;
+        } catch (err) {
+          showToast("❌ " + err.message, "error");
+          return false;
+        }
+      },
+    },
+    {
+      label: "← Назад к истории",
+      cls: "btn-secondary",
+      onClick: () => {
+        closeModal(true);
+        openTariffHistoryModal(aptId, true);
+        return false;
+      },
+    },
+  ]);
+
+  const initialSnap = readSnap();
+  const saveBtn = document.getElementById("modal-save-edit-tariff");
+  const updateDirty = () => {
+    const rateVal = (document.getElementById("et-rate")?.value || "").trim();
+    if (saveBtn) saveBtn.disabled = !rateVal || readSnap() === initialSnap;
+  };
+  document.getElementById("et-rate")?.addEventListener("input", updateDirty);
+  document.getElementById("et-eff-month")?.addEventListener("change", updateDirty);
+  document.getElementById("et-eff-year")?.addEventListener("change", updateDirty);
+}
+
+async function openTariffHistoryModal(aptId, initialEditMode = false) {
+  const apt = state.aptDetail?.apartment;
+  if (!apt || apt.id !== aptId) return;
+  try {
+    const res = await api(`/api/apartments/${aptId}/tariffs/history`);
+    const items = Array.isArray(res.items) ? res.items : [];
+    const itemsById = new Map(items.map(i => [i.id, i]));
+    let editMode = Boolean(initialEditMode) && items.length > 0;
+
+    const listHtml = items.length
+      ? items.map(i => `
+          <div class="table-row tariff-hist-row">
+            <div class="tariff-hist-info">
+              <div class="bold">${esc(i.label)}</div>
+              <div class="small muted">${esc(_formatTariffPeriod(i))}</div>
+            </div>
+            <div class="tariff-hist-right">
+              <b class="tariff-hist-rate">${fmtNum(i.rate)} ₽</b>
+              <div class="tariff-hist-actions ${editMode ? "" : "hidden"}">
+                <button type="button" class="btn btn-secondary btn-xs edit-tariff-hist-btn" data-tid="${i.id}" title="Редактировать" aria-label="Редактировать">✏️</button>
+                <button type="button" class="btn btn-danger btn-xs del-tariff-hist-btn" data-tid="${i.id}" title="Удалить" aria-label="Удалить">🗑</button>
+              </div>
+            </div>
+          </div>`).join("")
+      : `<p class="muted">История тарифов пуста.</p>`;
+
+    openModal(`📋 История тарифов — ${propShort(apt)}`, `
+      <div style="margin-bottom:10px">
+        <button type="button" class="btn btn-secondary" id="btn-add-hist-tariff">➕ Внести тариф за прошлый период</button>
+      </div>
+      <div id="tariff-hist-list" style="max-height:46vh;overflow:auto">${listHtml}</div>
+    `, [
+      {
+        id: "btn-toggle-edit-tariff-hist",
+        label: editMode ? "✓ Готово" : "✏️ Редактировать архивный тариф",
+        cls: editMode ? "" : "btn-secondary",
+        disabled: !items.length,
+        onClick: () => false,
+      },
+      {
+        id: "btn-back-tariff-hist",
+        label: "Назад",
+        cls: "btn-secondary",
+        onClick: () => {
+          haptic("light");
+          closeModal(true);
+          openTariffsModal(aptId);
+          return false;
+        },
+      },
+    ], { stackActions: true });
+
+    const toggleBtn = document.getElementById("btn-toggle-edit-tariff-hist");
+    if (toggleBtn) {
+      toggleBtn.onclick = () => {
+        if (!items.length || state.modalBusy) return;
+        haptic("light");
+        editMode = !editMode;
+        toggleBtn.textContent = editMode ? "✓ Готово" : "✏️ Редактировать архивный тариф";
+        toggleBtn.className = editMode ? "btn" : "btn btn-secondary";
+        document.querySelectorAll("#tariff-hist-list .tariff-hist-actions").forEach(el => {
+          el.classList.toggle("hidden", !editMode);
+        });
+      };
+    }
+
+    document.getElementById("btn-add-hist-tariff")?.addEventListener("click", () => {
+      haptic("light");
+      closeModal(true);
+      openAddHistoricalTariffModal(aptId);
+    });
+
+    document.querySelectorAll("#tariff-hist-list .edit-tariff-hist-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const item = itemsById.get(Number(btn.dataset.tid));
+        if (!item) return;
+        haptic("light");
+        closeModal(true);
+        openEditTariffEntryModal(aptId, item);
+      });
+    });
+
+    document.querySelectorAll("#tariff-hist-list .del-tariff-hist-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const item = itemsById.get(Number(btn.dataset.tid));
+        if (!item) return;
+        haptic("light");
+        closeModal(true);
+        openModal("🗑 Удалить тариф?", `
+          <p>Удалить запись тарифа <b>${esc(item.label)}</b> (${fmtNum(item.rate)} ₽, ${esc(_formatTariffPeriod(item))})?</p>
+          <p class="small muted">Расчёты за соответствующие месяцы будут пересчитаны по оставшимся тарифам.</p>
+        `, [
+          {
+            label: "🗑 Удалить",
+            cls: "btn-danger",
+            onClick: async () => {
+              try {
+                await api(`/api/apartments/${aptId}/tariffs/history/${item.id}`, { method: "DELETE" });
+                showToast("✅ Тариф удалён");
+                await loadApartmentDetail(aptId);
+                closeModal(true);
+                openTariffHistoryModal(aptId, true);
+                return false;
+              } catch (err) {
+                showToast("❌ " + err.message, "error");
+                return false;
+              }
+            },
+          },
+          {
+            label: "Отмена",
+            cls: "btn-secondary",
+            onClick: () => {
+              closeModal(true);
+              openTariffHistoryModal(aptId, true);
+              return false;
+            },
+          },
+        ]);
+      });
+    });
+  } catch (err) {
+    showToast("❌ " + err.message, "error");
+  }
+}
+
 function openTariffsModal(aptId) {
   const apt = state.aptDetail?.apartment;
   const tariffs = state.aptDetail?.tariffs || {};
+  const tariffDates = state.aptDetail?.tariff_effective_from || {};
   if (!apt || apt.id !== aptId) return;
 
   const checked = new Set(getEnabledMeters(apt));
@@ -2797,6 +3582,22 @@ function openTariffsModal(aptId) {
   const sewPlaceholder = checked.has("irrigation") && isIrrAfterCold
     ? (checked.has("hot_water") ? "ХВС + ГВС минус Полив" : "ХВС минус Полив")
     : (checked.has("hot_water") ? "ХВС + ГВС" : "ХВС");
+
+  // Resolve latest effective_from among currently active tariffs for display
+  const activeIsoDates = Object.values(tariffDates).filter(Boolean).sort();
+  const latestEffIso = activeIsoDates.length ? activeIsoDates[activeIsoDates.length - 1] : null;
+  const now = new Date();
+  let initEffYear = now.getFullYear();
+  let initEffMonth = now.getMonth() + 1;
+  let currentEffHint = "";
+  if (latestEffIso) {
+    const [ey, em] = latestEffIso.split("-").map(Number);
+    if (ey && em) {
+      initEffYear = ey;
+      initEffMonth = em;
+      currentEffHint = `Текущие тарифы действуют с ${MONTH_FULL_RU[em]} ${ey}. При смене тарифа выберите новый месяц и год — прежний тариф сохранится в истории.`;
+    }
+  }
 
   const fields = [];
   for (const m of METER_META.filter(x => x.id === "cold_water" || x.id === "hot_water")) {
@@ -2821,12 +3622,23 @@ function openTariffsModal(aptId) {
     <div style="margin-bottom:10px">
       <button type="button" class="btn btn-secondary" id="btn-tariff-hist">📋 История тарифов</button>
     </div>
+    <div class="field">
+      <label>📅 Начало действия тарифа</label>
+      <div class="month-year-grid">
+        <select id="t-eff-month">${buildMonthOptions(initEffMonth)}</select>
+        <select id="t-eff-year">${buildYearOptions(initEffYear, 2010, now.getFullYear() + 1)}</select>
+      </div>
+      ${currentEffHint ? `<div class="small muted">${esc(currentEffHint)}</div>` : ""}
+    </div>
     <div class="grid-2">${fields.join("") || '<p class="small muted">Нет подключённых счётчиков с отдельным тарифом.</p>'}</div>
     <div id="tariff-clear-err" class="inline-error mt-8 hidden"></div>
   `;
 
   const readSnap = () => {
-    const snap = {};
+    const snap = {
+      eff_m: String(document.getElementById("t-eff-month")?.value || ""),
+      eff_y: String(document.getElementById("t-eff-year")?.value || ""),
+    };
     for (const m of METER_META) {
       const el = document.getElementById(`t-${m.id}`);
       if (el) snap[m.id] = el.value.trim().replace(",", ".");
@@ -2858,10 +3670,16 @@ function openTariffsModal(aptId) {
             tariffsPayload.sewerage = "0";
           }
         }
+        const effYear = Number(document.getElementById("t-eff-year")?.value);
+        const effMonth = Number(document.getElementById("t-eff-month")?.value);
         try {
           await api(`/api/apartments/${aptId}/settings`, {
             method: "PUT",
-            body: { tariffs: tariffsPayload },
+            body: {
+              tariffs: tariffsPayload,
+              tariff_effective_year: effYear,
+              tariff_effective_month: effMonth,
+            },
           });
           showToast("✅ Тарифы сохранены");
           await loadApartmentDetail(aptId);
@@ -2903,21 +3721,188 @@ function openTariffsModal(aptId) {
   ["t-sewerage", ...METER_META.map(m => `t-${m.id}`)].forEach(id => {
     document.getElementById(id)?.addEventListener("input", updateDirty);
   });
+  document.getElementById("t-eff-month")?.addEventListener("change", updateDirty);
+  document.getElementById("t-eff-year")?.addEventListener("change", updateDirty);
 
-  document.getElementById("btn-tariff-hist")?.addEventListener("click", async () => {
+  document.getElementById("btn-tariff-hist")?.addEventListener("click", () => {
+    closeModal(true);
+    openTariffHistoryModal(aptId);
+  });
+}
+
+function openHistoricalReadingsModal(aptId) {
+  const apt = state.aptDetail?.apartment;
+  if (!apt || apt.id !== aptId) return;
+  const enabled = getEnabledMeters(apt);
+  const enabledMeta = METER_META.filter(m => enabled.includes(m.id));
+  if (!enabledMeta.length) {
+    return showToast("Для объекта не подключено ни одного счётчика", "error");
+  }
+
+  const now = new Date();
+  const prevMonthDate = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+  let selectedYear = prevMonthDate.getFullYear();
+  let selectedMonth = prevMonthDate.getMonth() + 1;
+  let loadSeq = 0;
+
+  const fieldsHtml = enabledMeta.map(m => `
+    <div class="field">
+      <label>${esc(m.label)} (${esc(m.unit)})</label>
+      <input type="text" inputmode="numeric" autocomplete="off" class="int-mask" id="hr-${m.id}" placeholder="Не изменять" />
+    </div>
+  `).join("");
+
+  const bodyHtml = `
+    <p class="small muted">Выберите любой прошлый месяц и год и внесите показания — они сразу отразятся в разделе «📈 Статистика».</p>
+    <div class="field mt-8">
+      <label>📅 Месяц и год показаний</label>
+      <div class="month-year-grid">
+        <select id="hr-month">${buildMonthOptions(selectedMonth)}</select>
+        <select id="hr-year">${buildYearOptions(selectedYear, 2010, now.getFullYear())}</select>
+      </div>
+    </div>
+    <div id="hr-existing-hint" class="small muted" style="margin-bottom:8px"></div>
+    <div class="grid-2">${fieldsHtml}</div>
+  `;
+
+  const submitHistorical = async (year, month, metersMap, forceReplace = false, allowChronology = false) => {
     try {
-      const res = await api(`/api/apartments/${aptId}/tariffs/history`);
-      const html = res.items.length
-        ? res.items.map(i => `<div class="table-row"><span>${esc(i.label)} · ${esc(i.effective_from)}</span><b>${fmtNum(i.rate)} ₽</b></div>`).join("")
-        : `<p class="muted">История тарифов пуста.</p>`;
-      closeModal(true);
-      openModal(`История тарифов — ${propShort(apt)}`, `<div style="max-height:55vh;overflow:auto">${html}</div>`, [
-        { label: "Закрыть", cls: "btn-secondary" },
-      ]);
+      const res = await api(`/api/apartments/${aptId}/readings/historical`, {
+        method: "POST",
+        body: {
+          year,
+          month,
+          ...metersMap,
+          force_replace: forceReplace,
+          allow_chronology_override: allowChronology,
+        },
+      });
+      if (res.needs_confirm_replace) {
+        setTimeout(() => {
+          openModal("⚠️ Заменить показания за месяц?", `<p>${esc(res.warning)}</p>`, [
+            {
+              label: "Заменить",
+              onClick: () => submitHistorical(year, month, metersMap, true, allowChronology),
+            },
+            { label: "Отмена", cls: "btn-secondary" },
+          ]);
+        }, 0);
+        return true;
+      }
+      if (res.needs_confirm_chronology) {
+        const warnHtml = String(res.warning || "")
+          .split("\n")
+          .filter(Boolean)
+          .map(ln => `<p>${esc(ln)}</p>`)
+          .join("");
+        setTimeout(() => {
+          openModal("⚠️ Проверка хронологии показаний", warnHtml, [
+            {
+              label: "Сохранить",
+              onClick: () => submitHistorical(year, month, metersMap, true, true),
+            },
+            { label: "Отмена", cls: "btn-secondary" },
+          ]);
+        }, 0);
+        return true;
+      }
+      showToast(`✅ Показания за ${MONTH_FULL_RU[month]} ${year} сохранены`);
+      await loadApartmentDetail(aptId);
+      return true;
     } catch (err) {
       showToast("❌ " + err.message, "error");
+      return false;
     }
+  };
+
+  openModal(`📜 История показаний — ${propShort(apt)}`, bodyHtml, [
+    {
+      id: "modal-save-hist-readings",
+      label: "💾 Сохранить",
+      disabled: true,
+      onClick: async () => {
+        const year = Number(document.getElementById("hr-year")?.value);
+        const month = Number(document.getElementById("hr-month")?.value);
+        const metersMap = {};
+        for (const m of enabledMeta) {
+          const el = document.getElementById(`hr-${m.id}`);
+          if (!el) continue;
+          const parsed = parseIntSpaces(el.value);
+          if (parsed.empty) continue;
+          if (!parsed.ok) {
+            showToast(`${m.plain}: ${parsed.error}`, "error");
+            return false;
+          }
+          metersMap[m.id] = parsed.value;
+        }
+        if (!Object.keys(metersMap).length) {
+          showToast("Введите хотя бы одно показание счётчика", "error");
+          return false;
+        }
+        return await submitHistorical(year, month, metersMap, false, false);
+      },
+    },
+    { label: "Отмена", cls: "btn-secondary" },
+  ]);
+
+  const saveBtn = document.getElementById("modal-save-hist-readings");
+  const updateReady = () => {
+    let anyValid = false;
+    let hasErr = false;
+    for (const m of enabledMeta) {
+      const el = document.getElementById(`hr-${m.id}`);
+      if (!el) continue;
+      const p = parseIntSpaces(el.value);
+      if (!p.empty && !p.ok) { hasErr = true; break; }
+      if (!p.empty && p.ok) anyValid = true;
+    }
+    if (saveBtn) saveBtn.disabled = hasErr || !anyValid;
+  };
+
+  enabledMeta.forEach(m => {
+    const el = document.getElementById(`hr-${m.id}`);
+    attachIntMask(el);
+    el?.addEventListener("input", updateReady);
   });
+
+  const refreshExistingForMonth = async () => {
+    const y = Number(document.getElementById("hr-year")?.value);
+    const m = Number(document.getElementById("hr-month")?.value);
+    const seq = ++loadSeq;
+    const hintEl = document.getElementById("hr-existing-hint");
+    if (hintEl) hintEl.textContent = "Проверяю сохранённые показания...";
+    try {
+      const resp = await api(`/api/apartments/${aptId}/history?year=${y}&month=${m}`);
+      if (seq !== loadSeq) return;
+      const latestByMt = {};
+      for (const r of (resp.readings || [])) {
+        if (!r.is_replacement_init && latestByMt[r.meter_type] === undefined) {
+          latestByMt[r.meter_type] = r.value;
+        }
+      }
+      const existingParts = [];
+      for (const meta of enabledMeta) {
+        const el = document.getElementById(`hr-${meta.id}`);
+        if (latestByMt[meta.id] !== undefined) {
+          existingParts.push(`${meta.plain}: ${fmtNum(latestByMt[meta.id])}`);
+          if (el) el.placeholder = `Сейчас: ${formatIntSpaces(latestByMt[meta.id])}`;
+        } else if (el) {
+          el.placeholder = "Не задано";
+        }
+      }
+      if (hintEl) {
+        hintEl.textContent = existingParts.length
+          ? `Уже внесено за ${MONTH_RU[m]} ${y}: ${existingParts.join(" · ")}`
+          : `За ${MONTH_RU[m]} ${y} показания ещё не вносились.`;
+      }
+    } catch (_) {
+      if (seq === loadSeq && hintEl) hintEl.textContent = "";
+    }
+  };
+
+  document.getElementById("hr-month")?.addEventListener("change", refreshExistingForMonth);
+  document.getElementById("hr-year")?.addEventListener("change", refreshExistingForMonth);
+  refreshExistingForMonth();
 }
 
 // ── Properties (Недвижимость) ─────────────────────────────────────────
@@ -3575,7 +4560,8 @@ function renderApartments(root) {
           `).join("")}
         </div>
         <div id="initial-clear-err" class="inline-error mt-8 hidden"></div>
-        <button class="btn mt-8" id="btn-save-initial" disabled>💾 Сохранить начальные показания</button>`;
+        <button class="btn mt-8" id="btn-save-initial" disabled>💾 Сохранить начальные показания</button>
+        <button type="button" class="btn btn-secondary mt-8" id="btn-open-historical-readings">📜 История показаний</button>`;
     } else {
       const initialRented = isPropertyRented(apt) || tenants.length > 0;
       const initialHasTenantSection = Boolean(apt.has_tenant || tenants.length > 0);
@@ -3761,6 +4747,10 @@ function renderApartments(root) {
     });
   }
 
+  document.getElementById("btn-open-historical-readings")?.addEventListener("click", () => {
+    haptic("light");
+    openHistoricalReadingsModal(apt.id);
+  });
   const saveInitialBtn = document.getElementById("btn-save-initial");
   if (saveInitialBtn) {
     for (const m of METER_META) {
@@ -4779,7 +5769,7 @@ function getAppGuideTopics() {
           <li><b>Переключение объектов:</b> используйте кнопки-чипы вверху или выпадающий список в шапке.</li>
           <li><b>Жёлтый значок 🟡:</b> появляется на объекте, если хотя бы один подключённый счётчик не сдан после установленного дня подачи.</li>
           <li><b>Водоотведение и полив:</b> для квартир водоотведение считается как ХВС + ГВС; для дома с поливом после ХВС — как ХВС (+ ГВС) минус Полив, а при параллельном подключении полив считается по отдельному тарифу.</li>
-          <li><b>📈 Статистика:</b> кнопка на вкладке «Обзор» открывает помесячную сводку по выбранному месяцу с переключением отображения в единицах измерения (м³, кВт·ч) или в рублях (с итоговой суммой).</li>
+          <li><b>📈 Статистика:</b> кнопка на вкладке «Обзор» открывает помесячную сводку по выбранному объекту и месяцу (в единицах измерения или в рублях), а кнопка <b>«📊 Сравнить с предыдущим периодом»</b> позволяет сравнить месяц с тем же месяцем прошлого года и посмотреть динамику по каждому ресурсу «За год» (Январь–Декабрь) или «Все данные».</li>
         </ul>
       </div>`,
   },
@@ -4806,10 +5796,10 @@ function getAppGuideTopics() {
         <ul>
           <li><b>🏠 Настройки объекта недвижимости:</b> смена типа недвижимости и адреса/номера.</li>
           <li><b>🚰 Имеющиеся счётчики:</b> выбор подключённых счётчиков воды, газа, полива и режима электричества (один тариф Т или Т1/Т2/Т3).</li>
-          <li><b>📏 Начальные показания:</b> базовые значения счётчиков, от которых ведётся первый расчёт.</li>
+          <li><b>📏 Начальные показания и 📜 История показаний:</b> базовые значения счётчиков для первого расчёта, а также кнопка «📜 История показаний» для внесения показаний за любой прошлый месяц и год.</li>
           <li><b>📅 Дни подачи показаний:</b> числа месяца (1–31), когда бот в ${notifAt} напомнит владельцам и нанимателям о необходимости зафиксировать показания.<div class="incomplete-banner"><b>¡ Важно !</b> Показания не передаются в управляющую компанию или в компанию-поставщик энергетических ресурсов! Передаваемое значение несёт исключительно информативную смысловую нагрузку! Обязанность по передаче показаний в управляющую компанию или в компанию-поставщик энергетических ресурсов лежит на Владельце или Нанимателе!</div></li>
           <li><b>🔔 Настройка уведомлений:</b> выбор часового пояса (с названием города) и удобного времени получения ежедневных напоминаний для семьи.</li>
-          <li><b>💰 Тарифы:</b> действующие ставки с сохранением истории изменений для корректного перерасчёта прошлых месяцев.</li>
+          <li><b>💰 Тарифы и 📋 История тарифов:</b> при вводе тарифа указывается месяц и год начала его действия (прежний тариф автоматически сохраняется в истории); в «Истории тарифов» отображаются периоды действия, можно добавить тариф за прошлый период, а по кнопке <b>«✏️ Редактировать архивный тариф»</b> — изменить или удалить любую запись тарифа.</li>
         </ul>
       </div>`,
   },

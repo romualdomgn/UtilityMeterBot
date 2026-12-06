@@ -43,6 +43,9 @@ from webapp.schemas import (
     FamilyOwnerBody,
     ExportBody,
     FamilyOwnerUpdateBody,
+    HistoricalReadingsBody,
+    HistoricalTariffsBody,
+    TariffEntryUpdateBody,
     NotificationSettingsBody,
     MeterDeviceItemBody,
     MeterDevicesUpdateBody,
@@ -1259,6 +1262,32 @@ def test_ui_strings_and_removed_photo_storage_notice():
     assert "stats-total-row" in app_js
     assert "stats-total-row" in style_css
     assert ".btn-wide" not in style_css
+    # Statistics property picker, YoY / Yearly / All-time comparison, Tariff effective month/year & Historical readings
+    assert 'id="stats-apt"' in app_js
+    assert "📊 Сравнить с предыдущим периодом" in app_js
+    assert "function openStatisticsCompareModal(" in app_js
+    assert "📅 Год к году" in app_js
+    assert "📆 За год" in app_js
+    assert "📈 Все данные" in app_js
+    assert 'id="t-eff-month"' in app_js
+    assert 'id="t-eff-year"' in app_js
+    assert "Начало действия тарифа" in app_js
+    assert "➕ Внести тариф за прошлый период" in app_js
+    assert 'id="btn-open-historical-readings"' in app_js
+    assert "📜 История показаний" in app_js
+    assert "function openHistoricalReadingsModal(" in app_js
+    assert "Редактировать архивный тариф" in app_js
+    assert "btn-toggle-edit-tariff-hist" in app_js
+    assert "function openEditTariffEntryModal(" in app_js
+    assert "edit-tariff-hist-btn" in app_js
+    assert "del-tariff-hist-btn" in app_js
+    assert 'id: "btn-back-tariff-hist"' in app_js
+    assert 'label: "Назад"' in app_js
+    assert 'aria-label="Редактировать">✏️</button>' in app_js
+    assert 'aria-label="Удалить">🗑</button>' in app_js
+    assert ">✏️ Редактировать</button>" not in app_js
+    assert ">🗑 Удалить</button>" not in app_js
+    assert ".tariff-hist-actions" in style_css
     for sec in ("dashboard", "submit", "history", "photo", "apartments", "families", "admin"):
         assert f'mountAiHelpButton(root, "{sec}")' in app_js
     # Phone number inputs/masks removed everywhere from UI and schemas
@@ -2203,3 +2232,246 @@ async def test_dashboard_statistics_history_payload_and_guide_sync(temp_db, monk
     base_dir = Path(__file__).resolve().parent.parent
     kb_md = (base_dir / "ai_knowledge" / "knowledge_base.md").read_text(encoding="utf-8")
     assert "📈 Статистика" in kb_md
+
+
+@pytest.mark.asyncio
+async def test_tenant_history_hides_telegram_id_while_landlord_sees_it(temp_db, monkeypatch):
+    fam = await crud.create_family("Семья История")
+    apt = await crud.create_apartment("42", fam.id, enabled_meters=["cold_water"])
+    await crud.get_or_create_user(201, name="Владелец", role="landlord", family_id=fam.id)
+    u_t, _ = await crud.get_or_create_user(301, name="Наниматель", role="tenant", family_id=fam.id)
+    await crud.link_user_to_apartment(apt.id, u_t.id, role="tenant")
+
+    landlord = WebAppUser(telegram_id=201, role="landlord", family_id=fam.id, name="Владелец")
+    tenant = WebAppUser(telegram_id=301, role="tenant", family_id=fam.id, name="Наниматель")
+    req = make_request()
+
+    monkeypatch.setattr(read_router, "local_today", lambda: datetime.date(2026, 11, 15))
+    monkeypatch.setattr(calculations, "local_today", lambda: datetime.date(2026, 11, 15))
+    await read_router.api_submit_water(apt.id, WaterReadingBody(cold_water=125), req, user=landlord)
+
+    t_hist = await read_router.api_history(apt.id, year=2026, month=11, user=tenant)
+    assert len(t_hist["readings"]) == 1
+    assert "submitted_by" not in t_hist["readings"][0]
+
+    l_hist = await read_router.api_history(apt.id, year=2026, month=11, user=landlord)
+    assert len(l_hist["readings"]) == 1
+    assert l_hist["readings"][0]["submitted_by"] == 201
+
+
+@pytest.mark.asyncio
+async def test_tariff_effective_month_historical_tariffs_historical_readings_and_statistics_compare(temp_db, monkeypatch):
+    fam = await crud.create_family("Семья Динамика")
+    apt = await crud.create_apartment("77", fam.id, enabled_meters=["cold_water", "t"])
+    await crud.get_or_create_user(201, name="Владелец", role="landlord", family_id=fam.id)
+    u_t, _ = await crud.get_or_create_user(301, name="Наниматель", role="tenant", family_id=fam.id)
+    await crud.link_user_to_apartment(apt.id, u_t.id, role="tenant")
+
+    landlord = WebAppUser(telegram_id=201, role="landlord", family_id=fam.id, name="Владелец")
+    tenant = WebAppUser(telegram_id=301, role="tenant", family_id=fam.id, name="Наниматель")
+
+    monkeypatch.setattr(apt_router, "local_today", lambda: datetime.date(2026, 11, 20))
+    monkeypatch.setattr(read_router, "local_today", lambda: datetime.date(2026, 11, 20))
+    monkeypatch.setattr(calculations, "local_today", lambda: datetime.date(2026, 11, 20))
+    monkeypatch.setattr(config, "local_today", lambda: datetime.date(2026, 11, 20))
+
+    await operations.update_initial_readings_atomic(apt.id, {"cold_water": 100, "t": 1000}, 201)
+
+    # 1. Set current tariffs starting Jul 2026 via settings
+    upd = await apt_router.api_update_settings(
+        apt.id,
+        ApartmentSettingsBody(
+            tariffs={"cold_water": "50", "t": "6"},
+            tariff_effective_year=2026,
+            tariff_effective_month=7,
+        ),
+        user=landlord,
+    )
+    assert upd["updated_tariffs"] == 2
+
+    # 2. Add historical tariffs starting Jan 2025 via POST /tariffs/history
+    h_add = await apt_router.api_add_historical_tariffs(
+        apt.id,
+        HistoricalTariffsBody(year=2025, month=1, tariffs={"cold_water": "40", "t": "5"}),
+        user=landlord,
+    )
+    assert h_add["ok"] is True
+    assert h_add["updated_tariffs"] == 2
+
+    # Updating the same historical month (Jan 2025) replaces rate without duplicating rows
+    h_upd = await apt_router.api_add_historical_tariffs(
+        apt.id,
+        HistoricalTariffsBody(year=2025, month=1, tariffs={"cold_water": "42"}),
+        user=landlord,
+    )
+    assert h_upd["updated_tariffs"] == 1
+
+    # Tenant cannot add historical tariffs
+    with pytest.raises(HTTPException) as exc_t_tar:
+        await apt_router.api_add_historical_tariffs(
+            apt.id,
+            HistoricalTariffsBody(year=2025, month=1, tariffs={"cold_water": "10"}),
+            user=tenant,
+        )
+    assert exc_t_tar.value.status_code == 403
+
+    # Tariff history computes effective_to automatically (Jan 2025 ends at Jul 2026)
+    t_hist = await apt_router.api_tariff_history(apt.id, user=landlord)
+    cw_items = [i for i in t_hist["items"] if i["tariff_type"] == "cold_water"]
+    assert len(cw_items) == 2
+    old_cw = next(i for i in cw_items if i["effective_year"] == 2025)
+    new_cw = next(i for i in cw_items if i["effective_year"] == 2026)
+    assert old_cw["rate"] == 42.0
+    assert old_cw["effective_to_year"] == 2026
+    assert old_cw["effective_to_month"] == 7
+    assert new_cw["rate"] == 50.0
+    assert new_cw["effective_to"] is None
+
+    # Detail exposes tariff_effective_from for active tariffs
+    detail = await apt_router.api_apartment_detail(apt.id, user=landlord)
+    assert detail["tariff_effective_from"]["cold_water"] == "2026-07-01"
+
+    # 3. Submit historical readings for Oct 2025, Nov 2025, Oct 2026, Nov 2026
+    r_oct25 = await read_router.api_submit_historical_readings(
+        apt.id, HistoricalReadingsBody(year=2025, month=10, cold_water=110, t=1100), user=landlord
+    )
+    assert r_oct25["ok"] is True
+
+    r_nov25 = await read_router.api_submit_historical_readings(
+        apt.id, HistoricalReadingsBody(year=2025, month=11, cold_water=120, t=1250), user=landlord
+    )
+    assert r_nov25["ok"] is True
+
+    # Replacing Nov 2025 without force_replace prompts confirmation
+    r_dup = await read_router.api_submit_historical_readings(
+        apt.id, HistoricalReadingsBody(year=2025, month=11, cold_water=122), user=landlord
+    )
+    assert r_dup["ok"] is False and r_dup["needs_confirm_replace"] is True
+
+    # Decreasing below Oct 2025 triggers chronology warning unless overridden
+    r_chr = await read_router.api_submit_historical_readings(
+        apt.id, HistoricalReadingsBody(year=2025, month=11, cold_water=105, force_replace=True), user=landlord
+    )
+    assert r_chr["ok"] is False and r_chr["needs_confirm_chronology"] is True
+
+    # Future month (Dec 2026) is rejected with 400
+    with pytest.raises(HTTPException) as exc_fut:
+        await read_router.api_submit_historical_readings(
+            apt.id, HistoricalReadingsBody(year=2026, month=12, cold_water=150), user=landlord
+        )
+    assert exc_fut.value.status_code == 400
+
+    # Tenant cannot submit historical readings
+    with pytest.raises(HTTPException) as exc_t_hr:
+        await read_router.api_submit_historical_readings(
+            apt.id, HistoricalReadingsBody(year=2025, month=9, cold_water=105), user=tenant
+        )
+    assert exc_t_hr.value.status_code == 403
+
+    await read_router.api_submit_historical_readings(
+        apt.id, HistoricalReadingsBody(year=2026, month=10, cold_water=200, t=2000), user=landlord
+    )
+    await read_router.api_submit_historical_readings(
+        apt.id, HistoricalReadingsBody(year=2026, month=11, cold_water=215, t=2200), user=landlord
+    )
+
+    # 4. GET /api/apartments/{id}/statistics returns multi-year series with historical tariffs applied!
+    stats = await read_router.api_statistics(apt.id, user=tenant)
+    assert stats["available_years"] == [2026, 2025]
+    assert [r["id"] for r in stats["available_resources"]] == ["cold_water", "t"]
+
+    # Nov 2025 uses 2025 historical tariffs (42 ₽ & 5 ₽): ХВС=10*42=420, T=150*5=750
+    nov25 = stats["monthly"]["2025-11"]
+    assert nov25["meters"]["cold_water"]["consumption"] == 10
+    assert nov25["meters"]["cold_water"]["tariff"] == 42.0
+    assert nov25["meters"]["cold_water"]["cost"] == 420
+    assert nov25["meters"]["t"]["consumption"] == 150
+    assert nov25["meters"]["t"]["cost"] == 750
+    assert nov25["grand_total"] == 1170
+
+    # Nov 2026 uses 2026 tariffs (50 ₽ & 6 ₽): ХВС=15*50=750, T=200*6=1200
+    nov26 = stats["monthly"]["2026-11"]
+    assert nov26["meters"]["cold_water"]["consumption"] == 15
+    assert nov26["meters"]["cold_water"]["tariff"] == 50.0
+    assert nov26["meters"]["cold_water"]["cost"] == 750
+    assert nov26["meters"]["t"]["consumption"] == 200
+    assert nov26["meters"]["t"]["cost"] == 1200
+    assert nov26["grand_total"] == 1950
+
+
+@pytest.mark.asyncio
+async def test_edit_and_delete_archived_tariff_history_entries_and_permissions(temp_db, monkeypatch):
+    fam_a = await crud.create_family("Семья Тарифы А")
+    fam_b = await crud.create_family("Семья Тарифы Б")
+    apt_a = await crud.create_apartment("10", fam_a.id, enabled_meters=["cold_water", "t"])
+    apt_b = await crud.create_apartment("20", fam_b.id, enabled_meters=["cold_water"])
+
+    await crud.get_or_create_user(201, name="Владелец А", role="landlord", family_id=fam_a.id)
+    await crud.get_or_create_user(202, name="Владелец Б", role="landlord", family_id=fam_b.id)
+    u_t, _ = await crud.get_or_create_user(301, name="Наниматель А", role="tenant", family_id=fam_a.id)
+    await crud.link_user_to_apartment(apt_a.id, u_t.id, role="tenant")
+
+    ll_a = WebAppUser(telegram_id=201, role="landlord", family_id=fam_a.id, name="Владелец А")
+    ll_b = WebAppUser(telegram_id=202, role="landlord", family_id=fam_b.id, name="Владелец Б")
+    tenant_a = WebAppUser(telegram_id=301, role="tenant", family_id=fam_a.id, name="Наниматель А")
+
+    monkeypatch.setattr(apt_router, "local_today", lambda: datetime.date(2026, 11, 20))
+    monkeypatch.setattr(config, "local_today", lambda: datetime.date(2026, 11, 20))
+
+    # Add two chronological tariffs for cold_water: Jan 2025 (40) and Jul 2026 (50)
+    await apt_router.api_add_historical_tariffs(
+        apt_a.id, HistoricalTariffsBody(year=2025, month=1, tariffs={"cold_water": "40"}), user=ll_a
+    )
+    await apt_router.api_add_historical_tariffs(
+        apt_a.id, HistoricalTariffsBody(year=2026, month=7, tariffs={"cold_water": "50"}), user=ll_a
+    )
+    hist1 = await apt_router.api_tariff_history(apt_a.id, user=ll_a)
+    rec_2025 = next(i for i in hist1["items"] if i["effective_year"] == 2025)
+    rec_2026 = next(i for i in hist1["items"] if i["effective_year"] == 2026)
+
+    # 1. Edit archived tariff rate & effective month (Jan 2025 -> Mar 2025, 43.5)
+    upd = await apt_router.api_update_tariff_history_item(
+        apt_a.id, rec_2025["id"], TariffEntryUpdateBody(year=2025, month=3, rate="43.5"), user=ll_a
+    )
+    assert upd["ok"] is True
+    assert upd["item"]["rate"] == 43.5
+    assert upd["item"]["effective_year"] == 2025 and upd["item"]["effective_month"] == 3
+
+    # 2. Moving tariff onto a month that already has another record for the same resource -> 400
+    with pytest.raises(HTTPException) as exc_dup:
+        await apt_router.api_update_tariff_history_item(
+            apt_a.id, rec_2025["id"], TariffEntryUpdateBody(year=2026, month=7, rate="44"), user=ll_a
+        )
+    assert exc_dup.value.status_code == 400
+
+    # 3. Zero rate for non-sewerage meter -> 400
+    with pytest.raises(HTTPException) as exc_zero:
+        await apt_router.api_update_tariff_history_item(
+            apt_a.id, rec_2025["id"], TariffEntryUpdateBody(year=2025, month=3, rate="0"), user=ll_a
+        )
+    assert exc_zero.value.status_code == 400
+
+    # 4. Tenant and cross-family landlord are blocked (403)
+    with pytest.raises(HTTPException) as exc_t:
+        await apt_router.api_delete_tariff_history_item(apt_a.id, rec_2025["id"], user=tenant_a)
+    assert exc_t.value.status_code == 403
+
+    with pytest.raises(HTTPException) as exc_cross:
+        await apt_router.api_update_tariff_history_item(
+            apt_b.id, rec_2025["id"], TariffEntryUpdateBody(year=2025, month=3, rate="10"), user=ll_b
+        )
+    assert exc_cross.value.status_code == 404
+
+    with pytest.raises(HTTPException) as exc_cross_del:
+        await apt_router.api_delete_tariff_history_item(apt_a.id, rec_2025["id"], user=ll_b)
+    assert exc_cross_del.value.status_code == 403
+
+    # 5. Delete the 2026 tariff -> 2025 tariff becomes currently active (effective_to is None)
+    del_res = await apt_router.api_delete_tariff_history_item(apt_a.id, rec_2026["id"], user=ll_a)
+    assert del_res["ok"] is True and del_res["deleted_id"] == rec_2026["id"]
+
+    hist2 = await apt_router.api_tariff_history(apt_a.id, user=ll_a)
+    assert len(hist2["items"]) == 1
+    assert hist2["items"][0]["id"] == rec_2025["id"]
+    assert hist2["items"][0]["rate"] == 43.5
+    assert hist2["items"][0]["effective_to"] is None

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 from decimal import Decimal, InvalidOperation
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -42,6 +43,8 @@ from webapp.schemas import (
     ApartmentCreateBody,
     ApartmentReorderBody,
     ApartmentSettingsBody,
+    HistoricalTariffsBody,
+    TariffEntryUpdateBody,
     InitialReadingsBody,
     MeterDevicesUpdateBody,
     MeterReplacementBody,
@@ -239,6 +242,10 @@ async def api_apartment_detail(apt_id: int, user: WebAppUser = Depends(get_curre
         mt: float(tariffs_raw[mt].rate) if tariffs_raw.get(mt) else None
         for mt in ALL_TARIFF_TYPES
     }
+    tariff_effective_from = {
+        mt: (tariffs_raw[mt].effective_from.isoformat() if tariffs_raw.get(mt) else None)
+        for mt in ALL_TARIFF_TYPES
+    }
     tenants = [
         {"telegram_id": t.telegram_id, "name": resolve_user_display_name(t, user.role, user.telegram_id)}
         for t in await crud.get_apartment_tenants(apt_id)
@@ -257,6 +264,7 @@ async def api_apartment_detail(apt_id: int, user: WebAppUser = Depends(get_curre
     return {
         "apartment": serialize_apartment(apt, has_linked_tenants=bool(tenants), has_overdue_meters=overdue),
         "tariffs": tariffs,
+        "tariff_effective_from": tariff_effective_from,
         "initial_readings": initial,
         "prev_readings": prev_vals,
         "month_base_info": month_base_info,
@@ -375,6 +383,15 @@ async def api_update_settings(
         if len(clean_number) > 50:
             raise HTTPException(400, "Название/номер объекта не длиннее 50 символов")
 
+    if (body.tariff_effective_year is None) != (body.tariff_effective_month is None):
+        raise HTTPException(400, "Укажите одновременно месяц и год начала действия тарифа")
+    tariff_effective_explicit = body.tariff_effective_year is not None and body.tariff_effective_month is not None
+    effective_from = (
+        datetime.date(body.tariff_effective_year, body.tariff_effective_month, 1)
+        if tariff_effective_explicit
+        else local_today()
+    )
+
     parsed_tariffs: dict[str, Decimal] = {}
     for mt, raw_rate in body.tariffs.items():
         if mt not in ALL_TARIFF_TYPES or raw_rate in (None, ""):
@@ -397,12 +414,13 @@ async def api_update_settings(
             gas_submission_day=body.gas_submission_day,
             tariffs=parsed_tariffs,
             changed_by=user.telegram_id,
-            effective_from=local_today(),
+            effective_from=effective_from,
             number=clean_number,
             property_type=body.property_type,
             enabled_meters=body.enabled_meters,
             irrigation_mode=body.irrigation_mode,
             fields_set=set(body.model_fields_set),
+            tariff_effective_explicit=tariff_effective_explicit,
         )
     except PermissionError as e:
         raise HTTPException(403, str(e))
@@ -418,7 +436,19 @@ async def api_tariff_history(apt_id: int, user: WebAppUser = Depends(get_current
     require_role(user, ("admin", "landlord"))
     if not await user_can_access_apartment(user.telegram_id, apt_id):
         raise HTTPException(403, "Нет доступа")
-    rows = await crud.get_tariff_history(apt_id)
+    rows = await crud.get_tariff_history(apt_id, limit=200)
+
+    # Compute effective_to per tariff_type: the start date of the next chronological tariff
+    by_type: dict[str, list] = {}
+    for r in rows:
+        by_type.setdefault(r.tariff_type, []).append(r)
+    effective_to_by_id: dict[int, datetime.date | None] = {}
+    for grp in by_type.values():
+        grp_asc = sorted(grp, key=lambda x: (x.effective_from, x.id))
+        for idx, rec in enumerate(grp_asc):
+            next_rec = grp_asc[idx + 1] if idx + 1 < len(grp_asc) else None
+            effective_to_by_id[rec.id] = next_rec.effective_from if next_rec else None
+
     return {
         "items": [
             {
@@ -427,11 +457,140 @@ async def api_tariff_history(apt_id: int, user: WebAppUser = Depends(get_current
                 "label": TARIFF_LABELS.get(r.tariff_type, r.tariff_type),
                 "rate": float(r.rate),
                 "effective_from": r.effective_from.strftime("%d.%m.%Y"),
+                "effective_from_iso": r.effective_from.isoformat(),
+                "effective_year": r.effective_from.year,
+                "effective_month": r.effective_from.month,
+                "effective_to": (
+                    effective_to_by_id[r.id].strftime("%d.%m.%Y")
+                    if effective_to_by_id.get(r.id)
+                    else None
+                ),
+                "effective_to_year": (
+                    effective_to_by_id[r.id].year if effective_to_by_id.get(r.id) else None
+                ),
+                "effective_to_month": (
+                    effective_to_by_id[r.id].month if effective_to_by_id.get(r.id) else None
+                ),
                 "changed_by": r.changed_by,
             }
             for r in rows
         ]
     }
+
+
+@router.post("/api/apartments/{apt_id}/tariffs/history")
+async def api_add_historical_tariffs(
+    apt_id: int,
+    body: HistoricalTariffsBody,
+    user: WebAppUser = Depends(get_current_user),
+):
+    require_role(user, ("admin", "landlord"))
+    if not await user_can_access_apartment(user.telegram_id, apt_id):
+        raise HTTPException(403, "Нет доступа")
+
+    parsed_tariffs: dict[str, Decimal] = {}
+    for mt, raw_rate in body.tariffs.items():
+        if mt not in ALL_TARIFF_TYPES or raw_rate in (None, ""):
+            continue
+        try:
+            rate = Decimal(str(raw_rate).strip().replace(",", "."))
+            too_small = rate < Decimal("0") if mt == SEWERAGE_TARIFF else rate <= Decimal("0")
+            if not rate.is_finite() or too_small or rate > MAX_TARIFF_RATE:
+                raise ValueError
+        except (InvalidOperation, ValueError):
+            raise HTTPException(400, f"Некорректный тариф для {mt}")
+        parsed_tariffs[mt] = rate
+
+    if not parsed_tariffs:
+        raise HTTPException(400, "Укажите хотя бы один тариф для сохранения")
+
+    eff_date = datetime.date(body.year, body.month, 1)
+    try:
+        updated = await operations.upsert_historical_tariffs_atomic(
+            apartment_id=apt_id,
+            tariffs=parsed_tariffs,
+            effective_from=eff_date,
+            changed_by=user.telegram_id,
+        )
+    except PermissionError as e:
+        raise HTTPException(403, str(e))
+    except LookupError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True, "updated_tariffs": updated, "effective_from": eff_date.isoformat()}
+
+
+@router.put("/api/apartments/{apt_id}/tariffs/history/{tariff_id}")
+async def api_update_tariff_history_item(
+    apt_id: int,
+    tariff_id: int,
+    body: TariffEntryUpdateBody,
+    user: WebAppUser = Depends(get_current_user),
+):
+    require_role(user, ("admin", "landlord"))
+    if not await user_can_access_apartment(user.telegram_id, apt_id):
+        raise HTTPException(403, "Нет доступа")
+
+    try:
+        rate = Decimal(str(body.rate).strip().replace(",", "."))
+        if not rate.is_finite() or rate < Decimal("0") or rate > MAX_TARIFF_RATE:
+            raise ValueError
+    except (InvalidOperation, ValueError):
+        raise HTTPException(400, "Некорректное значение тарифа")
+
+    eff_date = datetime.date(body.year, body.month, 1)
+    try:
+        rec = await operations.update_tariff_entry_atomic(
+            apartment_id=apt_id,
+            tariff_id=tariff_id,
+            rate=rate,
+            effective_from=eff_date,
+            changed_by=user.telegram_id,
+        )
+    except PermissionError as e:
+        raise HTTPException(403, str(e))
+    except LookupError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+    return {
+        "ok": True,
+        "item": {
+            "id": rec.id,
+            "tariff_type": rec.tariff_type,
+            "label": TARIFF_LABELS.get(rec.tariff_type, rec.tariff_type),
+            "rate": float(rec.rate),
+            "effective_from": rec.effective_from.strftime("%d.%m.%Y"),
+            "effective_year": rec.effective_from.year,
+            "effective_month": rec.effective_from.month,
+        },
+    }
+
+
+@router.delete("/api/apartments/{apt_id}/tariffs/history/{tariff_id}")
+async def api_delete_tariff_history_item(
+    apt_id: int,
+    tariff_id: int,
+    user: WebAppUser = Depends(get_current_user),
+):
+    require_role(user, ("admin", "landlord"))
+    if not await user_can_access_apartment(user.telegram_id, apt_id):
+        raise HTTPException(403, "Нет доступа")
+
+    try:
+        tariff_type = await operations.delete_tariff_entry_atomic(
+            apartment_id=apt_id,
+            tariff_id=tariff_id,
+            deleted_by=user.telegram_id,
+        )
+    except PermissionError as e:
+        raise HTTPException(403, str(e))
+    except LookupError as e:
+        raise HTTPException(404, str(e))
+
+    return {"ok": True, "deleted_id": tariff_id, "tariff_type": tariff_type}
 
 
 @router.put("/api/apartments/{apt_id}/initial-readings")

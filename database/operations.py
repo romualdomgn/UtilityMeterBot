@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import calendar
 import datetime
 import hashlib
 import json
@@ -19,6 +20,7 @@ from database.models import (
     ELECTRICITY_METERS,
     IRRIGATION_METERS,
     IRRIGATION_MODE_AFTER_COLD,
+    SEWERAGE_TARIFF,
     MULTI_ELECTRICITY_METERS,
     RENT_REMINDER_AFTER_DAYS,
     RENT_REMINDER_MODES,
@@ -784,6 +786,7 @@ async def update_apartment_settings_atomic(
     enabled_meters: Iterable[str] | None = None,
     irrigation_mode: str | None = None,
     fields_set: set[str] | None = None,
+    tariff_effective_explicit: bool = False,
 ) -> int:
     """P1-08: merge partial fields and validate effective configuration inside the write transaction."""
     async with UnitOfWork(write=True) as s:
@@ -831,21 +834,69 @@ async def update_apartment_settings_atomic(
             apt.gas_submission_day = gas_submission_day
 
         inserted_tariffs = 0
+        month_start = datetime.date(effective_from.year, effective_from.month, 1)
+        next_month = (
+            datetime.date(effective_from.year + 1, 1, 1)
+            if effective_from.month == 12
+            else datetime.date(effective_from.year, effective_from.month + 1, 1)
+        )
         for mt, rate in tariffs.items():
             if mt in IRRIGATION_METERS and eff_irr_mode == IRRIGATION_MODE_AFTER_COLD:
                 continue
-            res_latest = await s.execute(
-                select(Tariff)
-                .where(
-                    Tariff.apartment_id == apartment_id,
-                    Tariff.tariff_type == mt,
+            if tariff_effective_explicit:
+                res_same_month = await s.execute(
+                    select(Tariff)
+                    .where(
+                        Tariff.apartment_id == apartment_id,
+                        Tariff.tariff_type == mt,
+                        Tariff.effective_from >= month_start,
+                        Tariff.effective_from < next_month,
+                    )
+                    .order_by(desc(Tariff.effective_from), desc(Tariff.id))
                 )
-                .order_by(desc(Tariff.effective_from), desc(Tariff.id))
-                .limit(1)
-            )
-            latest = res_latest.scalar_one_or_none()
-            if latest is not None and Decimal(latest.rate) == rate:
-                continue
+                same_month_rows = list(res_same_month.scalars().all())
+                if same_month_rows:
+                    keeper = same_month_rows[0]
+                    changed = (Decimal(keeper.rate) != rate) or (keeper.effective_from != effective_from)
+                    if changed or len(same_month_rows) > 1:
+                        keeper.rate = rate
+                        keeper.effective_from = effective_from
+                        keeper.changed_by = changed_by
+                        for dup in same_month_rows[1:]:
+                            await s.delete(dup)
+                        inserted_tariffs += 1
+                    continue
+
+                res_latest = await s.execute(
+                    select(Tariff)
+                    .where(
+                        Tariff.apartment_id == apartment_id,
+                        Tariff.tariff_type == mt,
+                    )
+                    .order_by(desc(Tariff.effective_from), desc(Tariff.id))
+                    .limit(1)
+                )
+                latest = res_latest.scalar_one_or_none()
+                if (
+                    latest is not None
+                    and Decimal(latest.rate) == rate
+                    and latest.effective_from.year == effective_from.year
+                    and latest.effective_from.month == effective_from.month
+                ):
+                    continue
+            else:
+                res_latest = await s.execute(
+                    select(Tariff)
+                    .where(
+                        Tariff.apartment_id == apartment_id,
+                        Tariff.tariff_type == mt,
+                    )
+                    .order_by(desc(Tariff.effective_from), desc(Tariff.id))
+                    .limit(1)
+                )
+                latest = res_latest.scalar_one_or_none()
+                if latest is not None and Decimal(latest.rate) == rate:
+                    continue
 
             s.add(Tariff(
                 apartment_id=apartment_id,
@@ -872,6 +923,352 @@ async def update_apartment_settings_atomic(
         ))
         await bump_business_revision_in_session(s)
         return inserted_tariffs
+
+
+@dataclass
+class HistoricalSubmitOutcome:
+    status: str  # "saved" | "needs_confirm_replace" | "needs_confirm_chronology"
+    existing_meters: list[str] = field(default_factory=list)
+    violations: list[dict] = field(default_factory=list)
+    saved_count: int = 0
+
+
+async def upsert_historical_tariffs_atomic(
+    apartment_id: int,
+    tariffs: dict[str, Decimal],
+    effective_from: datetime.date,
+    changed_by: int,
+) -> int:
+    """Insert or update tariffs for a chosen historical/effective month without duplicates."""
+    if not tariffs:
+        raise ValueError("Укажите хотя бы один тариф")
+    month_start = datetime.date(effective_from.year, effective_from.month, 1)
+    next_month = (
+        datetime.date(effective_from.year + 1, 1, 1)
+        if effective_from.month == 12
+        else datetime.date(effective_from.year, effective_from.month + 1, 1)
+    )
+
+    async with UnitOfWork(write=True) as s:
+        apt, _ = await assert_can_access_apartment_in_session(
+            s, changed_by, apartment_id, allow_tenant=False
+        )
+        eff_irr_mode = get_apartment_irrigation_mode(apt)
+        updated = 0
+        details_parts: list[str] = []
+
+        for mt, rate in tariffs.items():
+            if mt in IRRIGATION_METERS and eff_irr_mode == IRRIGATION_MODE_AFTER_COLD:
+                continue
+            res_same = await s.execute(
+                select(Tariff)
+                .where(
+                    Tariff.apartment_id == apartment_id,
+                    Tariff.tariff_type == mt,
+                    Tariff.effective_from >= month_start,
+                    Tariff.effective_from < next_month,
+                )
+                .order_by(desc(Tariff.effective_from), desc(Tariff.id))
+            )
+            same_rows = list(res_same.scalars().all())
+            if same_rows:
+                keeper = same_rows[0]
+                keeper.rate = rate
+                keeper.effective_from = month_start
+                keeper.changed_by = changed_by
+                for dup in same_rows[1:]:
+                    await s.delete(dup)
+            else:
+                s.add(Tariff(
+                    apartment_id=apartment_id,
+                    tariff_type=mt,
+                    rate=rate,
+                    effective_from=month_start,
+                    changed_by=changed_by,
+                ))
+            updated += 1
+            details_parts.append(f"{mt}={rate}")
+
+        if updated:
+            s.add(AuditLog(
+                user_telegram_id=changed_by,
+                family_id=apt.family_id,
+                action="upsert_historical_tariff",
+                details=(
+                    f"{format_property_short(apt)} (id={apartment_id}), "
+                    f"с {month_start.strftime('%m.%Y')}: {', '.join(details_parts)}"
+                ),
+            ))
+            await bump_business_revision_in_session(s)
+        return updated
+
+
+async def update_tariff_entry_atomic(
+    apartment_id: int,
+    tariff_id: int,
+    rate: Decimal,
+    effective_from: datetime.date,
+    changed_by: int,
+) -> Tariff:
+    """Update rate and/or effective month of an existing tariff history record atomically."""
+    month_start = datetime.date(effective_from.year, effective_from.month, 1)
+    next_month = (
+        datetime.date(effective_from.year + 1, 1, 1)
+        if effective_from.month == 12
+        else datetime.date(effective_from.year, effective_from.month + 1, 1)
+    )
+
+    async with UnitOfWork(write=True) as s:
+        apt, _ = await assert_can_access_apartment_in_session(
+            s, changed_by, apartment_id, allow_tenant=False
+        )
+        res = await s.execute(
+            select(Tariff).where(
+                Tariff.id == tariff_id,
+                Tariff.apartment_id == apartment_id,
+            )
+        )
+        rec = res.scalar_one_or_none()
+        if rec is None:
+            raise LookupError("Запись тарифа не найдена")
+
+        too_small = rate < Decimal("0") if rec.tariff_type == SEWERAGE_TARIFF else rate <= Decimal("0")
+        if not rate.is_finite() or too_small:
+            raise ValueError(
+                "Тариф водоотведения не может быть отрицательным"
+                if rec.tariff_type == SEWERAGE_TARIFF
+                else "Тариф должен быть больше 0"
+            )
+
+        res_conflict = await s.execute(
+            select(Tariff.id).where(
+                Tariff.apartment_id == apartment_id,
+                Tariff.tariff_type == rec.tariff_type,
+                Tariff.id != rec.id,
+                Tariff.effective_from >= month_start,
+                Tariff.effective_from < next_month,
+            ).limit(1)
+        )
+        if res_conflict.scalar_one_or_none() is not None:
+            raise ValueError(
+                f"Для этого ресурса уже есть другой тариф за {month_start.strftime('%m.%Y')} — "
+                f"отредактируйте или удалите его"
+            )
+
+        old_rate = Decimal(rec.rate)
+        old_from = rec.effective_from
+        rec.rate = rate
+        rec.effective_from = month_start
+        rec.changed_by = changed_by
+
+        s.add(AuditLog(
+            user_telegram_id=changed_by,
+            family_id=apt.family_id,
+            action="update_tariff_history",
+            details=(
+                f"{format_property_short(apt)} (id={apartment_id}), "
+                f"тариф #{rec.id} ({rec.tariff_type}): "
+                f"{old_rate} с {old_from.strftime('%m.%Y')} → {rate} с {month_start.strftime('%m.%Y')}"
+            ),
+        ))
+        await bump_business_revision_in_session(s)
+        await s.flush()
+        await s.refresh(rec)
+        return rec
+
+
+async def delete_tariff_entry_atomic(
+    apartment_id: int,
+    tariff_id: int,
+    deleted_by: int,
+) -> str:
+    """Delete a tariff history record atomically and log to audit."""
+    async with UnitOfWork(write=True) as s:
+        apt, _ = await assert_can_access_apartment_in_session(
+            s, deleted_by, apartment_id, allow_tenant=False
+        )
+        res = await s.execute(
+            select(Tariff).where(
+                Tariff.id == tariff_id,
+                Tariff.apartment_id == apartment_id,
+            )
+        )
+        rec = res.scalar_one_or_none()
+        if rec is None:
+            raise LookupError("Запись тарифа не найдена")
+
+        tariff_type = rec.tariff_type
+        old_rate = Decimal(rec.rate)
+        old_from = rec.effective_from
+        await s.delete(rec)
+
+        s.add(AuditLog(
+            user_telegram_id=deleted_by,
+            family_id=apt.family_id,
+            action="delete_tariff_history",
+            details=(
+                f"{format_property_short(apt)} (id={apartment_id}), "
+                f"удалён тариф #{tariff_id} ({tariff_type}, {old_rate} с {old_from.strftime('%m.%Y')})"
+            ),
+        ))
+        await bump_business_revision_in_session(s)
+        return tariff_type
+
+
+async def submit_historical_readings_atomic(
+    apartment_id: int,
+    year: int,
+    month: int,
+    meters: dict[str, int],
+    submitted_by: int,
+    today: datetime.date,
+    force_replace: bool = False,
+    allow_chronology_override: bool = False,
+) -> HistoricalSubmitOutcome:
+    """Insert or update meter readings for a past (or current) month for historical statistics."""
+    if not meters:
+        raise ValueError("Укажите хотя бы одно показание счётчика")
+    if (year, month) > (today.year, today.month):
+        raise ValueError("Нельзя внести показания за будущий месяц")
+
+    first_day = datetime.date(year, month, 1)
+    next_month = (
+        datetime.date(year + 1, 1, 1)
+        if month == 12
+        else datetime.date(year, month + 1, 1)
+    )
+    last_day = calendar.monthrange(year, month)[1]
+    target_date = today if (year, month) == (today.year, today.month) else datetime.date(year, month, last_day)
+
+    async with UnitOfWork(write=True) as s:
+        apt, _ = await assert_can_access_apartment_in_session(
+            s, submitted_by, apartment_id, allow_tenant=False
+        )
+        enabled = set(get_apartment_enabled_meters(apt))
+        for mt in meters:
+            if mt not in enabled:
+                label = METER_PLAIN_LABELS.get(mt, mt)
+                raise ValueError(f"Счётчик «{label}» не подключён для этого объекта")
+
+        existing_in_month: dict[str, list[MeterReading]] = {}
+        existing_meters: list[str] = []
+        violations: list[dict] = []
+
+        for mt, val in meters.items():
+            res_cur = await s.execute(
+                select(MeterReading)
+                .where(
+                    MeterReading.apartment_id == apartment_id,
+                    MeterReading.meter_type == mt,
+                    MeterReading.reading_date >= first_day,
+                    MeterReading.reading_date < next_month,
+                    MeterReading.is_replacement_init.is_(False),
+                )
+                .order_by(desc(MeterReading.reading_date), desc(MeterReading.id))
+            )
+            cur_rows = list(res_cur.scalars().all())
+            existing_in_month[mt] = cur_rows
+            if cur_rows:
+                existing_meters.append(mt)
+
+            # Check earlier reading (strictly before target month)
+            res_prev = await s.execute(
+                select(MeterReading)
+                .where(
+                    MeterReading.apartment_id == apartment_id,
+                    MeterReading.meter_type == mt,
+                    MeterReading.reading_date < first_day,
+                )
+                .order_by(desc(MeterReading.reading_date), desc(MeterReading.id))
+                .limit(1)
+            )
+            prev_rec = res_prev.scalar_one_or_none()
+            if prev_rec is not None and val < prev_rec.value:
+                violations.append({
+                    "meter_type": mt,
+                    "kind": "less_than_prev",
+                    "value": val,
+                    "neighbor_value": prev_rec.value,
+                    "neighbor_date": prev_rec.reading_date.strftime("%d.%m.%Y"),
+                })
+
+            # Check later normal reading (strictly after target month)
+            res_next = await s.execute(
+                select(MeterReading)
+                .where(
+                    MeterReading.apartment_id == apartment_id,
+                    MeterReading.meter_type == mt,
+                    MeterReading.reading_date >= next_month,
+                    MeterReading.is_replacement_init.is_(False),
+                )
+                .order_by(MeterReading.reading_date, MeterReading.id)
+                .limit(1)
+            )
+            next_rec = res_next.scalar_one_or_none()
+            # Only flag if there is no meter replacement between target_date and next_rec
+            if next_rec is not None and val > next_rec.value:
+                res_rep = await s.execute(
+                    select(MeterReplacement.id)
+                    .where(
+                        MeterReplacement.apartment_id == apartment_id,
+                        MeterReplacement.meter_type == mt,
+                        MeterReplacement.replacement_date >= first_day,
+                        MeterReplacement.replacement_date <= next_rec.reading_date,
+                    )
+                    .limit(1)
+                )
+                if res_rep.scalar_one_or_none() is None:
+                    violations.append({
+                        "meter_type": mt,
+                        "kind": "greater_than_next",
+                        "value": val,
+                        "neighbor_value": next_rec.value,
+                        "neighbor_date": next_rec.reading_date.strftime("%d.%m.%Y"),
+                    })
+
+        if existing_meters and not force_replace:
+            return HistoricalSubmitOutcome(
+                status="needs_confirm_replace",
+                existing_meters=existing_meters,
+            )
+
+        if violations and not allow_chronology_override:
+            return HistoricalSubmitOutcome(
+                status="needs_confirm_chronology",
+                violations=violations,
+            )
+
+        details_parts: list[str] = []
+        for mt, val in meters.items():
+            cur_rows = existing_in_month.get(mt) or []
+            if cur_rows:
+                keeper = cur_rows[0]
+                keeper.value = val
+                keeper.submitted_by = submitted_by
+                for dup in cur_rows[1:]:
+                    await s.delete(dup)
+            else:
+                s.add(MeterReading(
+                    apartment_id=apartment_id,
+                    meter_type=mt,
+                    value=val,
+                    submitted_by=submitted_by,
+                    reading_date=target_date,
+                    is_replacement_init=False,
+                ))
+            details_parts.append(f"{METER_PLAIN_LABELS.get(mt, mt)}={val}")
+
+        s.add(AuditLog(
+            user_telegram_id=submitted_by,
+            family_id=apt.family_id,
+            action="submit_historical_readings",
+            details=(
+                f"{format_property_short(apt)} (id={apartment_id}), "
+                f"за {month:02d}.{year}: {', '.join(details_parts)}"
+            ),
+        ))
+        await bump_business_revision_in_session(s)
+        return HistoricalSubmitOutcome(status="saved", saved_count=len(meters))
 
 
 async def update_initial_readings_atomic(

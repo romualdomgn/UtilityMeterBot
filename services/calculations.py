@@ -587,3 +587,73 @@ def format_reading_notification(
         return f"{label}: {fmt_num(prev_val)} → <b>{fmt_num(new_val)}</b> {unit} (корректировка)"
     diff = new_val - prev_val
     return f"{label}: {fmt_num(prev_val)} → <b>{fmt_num(new_val)}</b> {unit} (расход: {fmt_num(diff)} {unit})"
+
+
+async def calculate_apartment_statistics(apartment_id: int) -> dict:
+    """Compute monthly billing series, available resources, and years for Statistics & Comparisons."""
+    today = local_today()
+    apt = await crud.get_apartment(apartment_id)
+    if not apt:
+        raise LookupError("Объект недвижимости не найден")
+
+    enabled_meters = get_apartment_enabled_meters(apt)
+    irrigation_mode = get_apartment_irrigation_mode(apt)
+    raw_months = await crud.get_reading_months(apartment_id)
+
+    month_set: set[tuple[int, int]] = set(raw_months)
+    month_set.add((today.year, today.month))
+    sorted_months_desc = sorted(month_set, reverse=True)
+
+    monthly_map: dict[str, dict] = {}
+    seen_meters: set[str] = set(enabled_meters)
+    has_sewerage_anywhere = False
+
+    for y, m in sorted_months_desc:
+        b = (await calculate_billing(apartment_id, year=y, month=m)).to_dict()
+        monthly_map[f"{y}-{m}"] = b
+        for mt in (b.get("meters") or {}).keys():
+            seen_meters.add(mt)
+        if b.get("sewerage"):
+            has_sewerage_anywhere = True
+
+    # Build ordered list of available resources for per-resource yearly / all-time views
+    available_resources: list[dict] = []
+    sewerage_added = False
+    ordered_meters = [mt for mt in ALL_METERS if mt in seen_meters]
+    for idx, mt in enumerate(ordered_meters):
+        label = "⚡ Электричество" if mt == "t" else METER_LABELS.get(mt, mt)
+        available_resources.append({
+            "id": mt,
+            "label": label,
+            "unit": METER_UNITS.get(mt, ""),
+        })
+        is_dom_water = mt in WATER_METERS
+        next_is_dom_water = (idx + 1 < len(ordered_meters)) and (ordered_meters[idx + 1] in WATER_METERS)
+        if has_sewerage_anywhere and is_dom_water and not next_is_dom_water and not sewerage_added:
+            available_resources.append({
+                "id": SEWERAGE_TARIFF,
+                "label": TARIFF_LABELS.get(SEWERAGE_TARIFF, "🚰 Водоотведение"),
+                "unit": "м³",
+            })
+            sewerage_added = True
+    if has_sewerage_anywhere and not sewerage_added:
+        available_resources.append({
+            "id": SEWERAGE_TARIFF,
+            "label": TARIFF_LABELS.get(SEWERAGE_TARIFF, "🚰 Водоотведение"),
+            "unit": "м³",
+        })
+
+    years_set = {y for y, _ in sorted_months_desc}
+    years_set.add(today.year)
+    available_years = sorted(years_set, reverse=True)
+
+    return {
+        "apartment_id": apartment_id,
+        "current_year": today.year,
+        "current_month": today.month,
+        "irrigation_mode": irrigation_mode,
+        "available_years": available_years,
+        "available_resources": available_resources,
+        "months": [{"year": y, "month": m} for y, m in sorted_months_desc],
+        "monthly": monthly_map,
+    }

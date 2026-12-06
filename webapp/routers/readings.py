@@ -12,12 +12,13 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Reques
 from config import MAX_PHOTO_BYTES, local_today
 from database import crud, operations
 from database.models import (
+    ALL_METERS,
     METER_LABELS,
     METER_PLAIN_LABELS,
     METER_UNITS,
 )
 from services.access import user_can_access_apartment
-from services.calculations import calculate_billing
+from services.calculations import calculate_apartment_statistics, calculate_billing
 from services.notifications import (
     dispatch_notification,
     forward_meter_photo_detailed,
@@ -27,6 +28,7 @@ from webapp.auth import WebAppUser, get_current_user
 from webapp.schemas import (
     ElectricityReadingBody,
     GasReadingBody,
+    HistoricalReadingsBody,
     ReadingCorrectionBody,
     WaterReadingBody,
     require_role,
@@ -232,23 +234,111 @@ async def api_history(
         rows = await crud.get_all_readings(apt_id, limit=60)
         billing = (await calculate_billing(apt_id)).to_dict()
 
+    is_tenant = user.role == "tenant"
+    serialized_readings = []
+    for r in rows:
+        item = {
+            "id": r.id,
+            "meter_type": r.meter_type,
+            "label": METER_LABELS.get(r.meter_type, r.meter_type),
+            "unit": METER_UNITS.get(r.meter_type, ""),
+            "value": r.value,
+            "reading_date": r.reading_date.strftime("%d.%m.%Y"),
+            "is_replacement_init": bool(getattr(r, "is_replacement_init", False)),
+        }
+        if not is_tenant:
+            item["submitted_by"] = r.submitted_by
+        serialized_readings.append(item)
+
     return {
         "months": [{"year": y, "month": m} for y, m in months],
         "billing": billing,
-        "readings": [
-            {
-                "id": r.id,
-                "meter_type": r.meter_type,
-                "label": METER_LABELS.get(r.meter_type, r.meter_type),
-                "unit": METER_UNITS.get(r.meter_type, ""),
-                "value": r.value,
-                "reading_date": r.reading_date.strftime("%d.%m.%Y"),
-                "submitted_by": r.submitted_by,
-                "is_replacement_init": bool(getattr(r, "is_replacement_init", False)),
-            }
-            for r in rows
-        ],
+        "readings": serialized_readings,
     }
+
+
+@router.get("/api/apartments/{apt_id}/statistics")
+async def api_statistics(
+    apt_id: int,
+    user: WebAppUser = Depends(get_current_user),
+):
+    if not await user_can_access_apartment(user.telegram_id, apt_id):
+        raise HTTPException(403, "Нет доступа к объекту недвижимости")
+    try:
+        return await calculate_apartment_statistics(apt_id)
+    except LookupError as e:
+        raise HTTPException(404, str(e))
+
+
+@router.post("/api/apartments/{apt_id}/readings/historical")
+async def api_submit_historical_readings(
+    apt_id: int,
+    body: HistoricalReadingsBody,
+    user: WebAppUser = Depends(get_current_user),
+):
+    require_role(user, ("admin", "landlord"))
+    if not await user_can_access_apartment(user.telegram_id, apt_id):
+        raise HTTPException(403, "Нет доступа к объекту недвижимости")
+
+    meters = {
+        mt: getattr(body, mt)
+        for mt in ALL_METERS
+        if getattr(body, mt, None) is not None
+    }
+    if not meters:
+        raise HTTPException(400, "Укажите показание хотя бы одного счётчика")
+
+    try:
+        outcome = await operations.submit_historical_readings_atomic(
+            apartment_id=apt_id,
+            year=body.year,
+            month=body.month,
+            meters=meters,
+            submitted_by=user.telegram_id,
+            today=local_today(),
+            force_replace=body.force_replace,
+            allow_chronology_override=body.allow_chronology_override,
+        )
+    except PermissionError as e:
+        raise HTTPException(403, str(e))
+    except LookupError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+    if outcome.status == "needs_confirm_replace":
+        labels = ", ".join(METER_PLAIN_LABELS.get(mt, mt) for mt in outcome.existing_meters)
+        return {
+            "ok": False,
+            "needs_confirm_replace": True,
+            "existing_meters": outcome.existing_meters,
+            "warning": (
+                f"За {body.month:02d}.{body.year} уже есть сохранённые показания ({labels}). "
+                f"Заменить их новыми значениями?"
+            ),
+        }
+
+    if outcome.status == "needs_confirm_chronology":
+        lines = []
+        for v in outcome.violations:
+            lbl = METER_PLAIN_LABELS.get(v["meter_type"], v["meter_type"])
+            if v["kind"] == "less_than_prev":
+                lines.append(f"{lbl}: {v['value']} меньше более раннего показания {v['neighbor_value']} (от {v['neighbor_date']})")
+            else:
+                lines.append(f"{lbl}: {v['value']} больше более позднего показания {v['neighbor_value']} (от {v['neighbor_date']})")
+        return {
+            "ok": False,
+            "needs_confirm_chronology": True,
+            "violations": outcome.violations,
+            "warning": (
+                "Обнаружено расхождение с соседними месяцами:\n"
+                + "\n".join(f"• {ln}" for ln in lines)
+                + "\n\nВсё равно сохранить эти показания?"
+            ),
+        }
+
+    billing = (await calculate_billing(apt_id, year=body.year, month=body.month)).to_dict()
+    return {"ok": True, "saved_count": outcome.saved_count, "billing": billing}
 
 
 @router.put("/api/readings/{reading_id}")
