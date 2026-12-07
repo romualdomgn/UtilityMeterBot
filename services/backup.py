@@ -292,6 +292,7 @@ def _create_family_backup_sync(family_id: int) -> Path:
                     dst.execute("DELETE FROM audit_logs")
 
             apt_scoped_tables = (
+                "service_charges",
                 "meter_submissions",
                 "meter_replacements",
                 "meter_devices",

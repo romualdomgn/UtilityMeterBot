@@ -13,6 +13,8 @@ from config import local_today
 from database import crud
 from database.models import (
     ALL_METERS,
+    ALL_EXTENDED_TARIFF_TYPES,
+    ALL_HOUSING_SERVICES,
     ALL_TARIFF_TYPES,
     Apartment,
     ELECTRICITY_METERS,
@@ -26,10 +28,14 @@ from database.models import (
     MeterReading,
     MeterReplacement,
     SEWERAGE_TARIFF,
+    HOUSING_SERVICE_LABELS,
+    HOUSING_SERVICE_SHORT_LABELS,
+    ServiceCharge,
     TARIFF_LABELS,
     Tariff,
     WATER_METERS,
     get_apartment_enabled_meters,
+    get_apartment_housing_services,
     get_apartment_irrigation_mode,
 )
 
@@ -89,11 +95,35 @@ class MeterResult:
 
 
 @dataclass
+class HousingServiceResult:
+    service_type: str
+    label: str
+    short_label: str
+    fixed: bool
+    reference_amount: int | None
+    amount: int
+    submitted: bool
+
+    def to_dict(self) -> dict:
+        return {
+            "service_type": self.service_type,
+            "label": self.label,
+            "short_label": self.short_label,
+            "fixed": self.fixed,
+            "reference_amount": self.reference_amount,
+            "amount": self.amount,
+            "cost": self.amount,
+            "submitted": self.submitted,
+        }
+
+
+@dataclass
 class BillingResult:
     apartment_id: int
     period_label: str
     meters: dict[str, MeterResult] = field(default_factory=dict)
     sewerage: MeterResult | None = None
+    housing_services: dict[str, HousingServiceResult] = field(default_factory=dict)
     irrigation_mode: str = IRRIGATION_MODE_PARALLEL
     irrigation_exceeds_cold: bool = False
 
@@ -138,7 +168,11 @@ class BillingResult:
         return sum(self.meters[m].cost for m in GAS_METERS if m in self.meters)
 
     @property
-    def grand_total(self) -> int:
+    def housing_services_total(self) -> int:
+        return sum(s.amount for s in self.housing_services.values())
+
+    @property
+    def meters_grand_total(self) -> int:
         return (
             self.water_total
             + self.sewerage_total
@@ -146,6 +180,10 @@ class BillingResult:
             + self.electricity_total
             + self.gas_total
         )
+
+    @property
+    def grand_total(self) -> int:
+        return self.meters_grand_total + self.housing_services_total
 
     @property
     def incomplete_reasons(self) -> list[str]:
@@ -183,6 +221,9 @@ class BillingResult:
             "electricity_total": self.electricity_total,
             "gas_consumption_total": self.gas_consumption_total,
             "gas_total": self.gas_total,
+            "housing_services": {k: v.to_dict() for k, v in self.housing_services.items()},
+            "housing_services_total": self.housing_services_total,
+            "meters_grand_total": self.meters_grand_total,
             "grand_total": self.grand_total,
             "is_complete": self.is_complete,
             "incomplete_reasons": self.incomplete_reasons,
@@ -260,7 +301,7 @@ async def _read_billing_snapshot_in_session(
 
     apt = await s.get(Apartment, apartment_id)
 
-    tariffs: dict[str, Tariff | None] = {mt: None for mt in ALL_TARIFF_TYPES}
+    tariffs: dict[str, Tariff | None] = {mt: None for mt in ALL_EXTENDED_TARIFF_TYPES}
     res_t = await s.execute(
         select(Tariff)
         .where(Tariff.apartment_id == apartment_id, Tariff.effective_from <= tariff_date)
@@ -327,7 +368,24 @@ async def _read_billing_snapshot_in_session(
             if r.meter_type not in latest_any:
                 latest_any[r.meter_type] = r
 
-    return apt, tariffs, initials, month_readings, month_replacements, latest_before, latest_any
+    month_service_charges: dict[str, ServiceCharge] = {}
+    if include_month_rows:
+        res_sc = await s.execute(
+            select(ServiceCharge)
+            .where(
+                and_(
+                    ServiceCharge.apartment_id == apartment_id,
+                    ServiceCharge.charge_date >= first_day,
+                    ServiceCharge.charge_date < next_month,
+                )
+            )
+            .order_by(desc(ServiceCharge.charge_date), desc(ServiceCharge.id))
+        )
+        for sc in res_sc.scalars().all():
+            if sc.service_type not in month_service_charges:
+                month_service_charges[sc.service_type] = sc
+
+    return apt, tariffs, initials, month_readings, month_replacements, latest_before, latest_any, month_service_charges
 
 
 async def get_month_base_info(
@@ -341,7 +399,7 @@ async def get_month_base_info(
     target_month = month or today.month
 
     async with crud.UnitOfWork() as s:
-        apt, _, initials, month_readings, month_replacements, latest_before, _ = (
+        apt, _, initials, month_readings, month_replacements, latest_before, _, _ = (
             await _read_billing_snapshot_in_session(
                 s, apartment_id, target_year, target_month, today, include_month_rows=True
             )
@@ -388,6 +446,7 @@ async def calculate_billing(
     current_readings: dict[str, int] | None = None,
     year: int | None = None,
     month: int | None = None,
+    include_housing_services: bool = True,
 ) -> BillingResult:
     today = local_today()
     target_year = year or today.year
@@ -399,7 +458,7 @@ async def calculate_billing(
     tariff_date = today if current_readings is not None else end_of_month
 
     async with crud.UnitOfWork() as s:
-        apt, tariffs, initials, month_readings, month_replacements, latest_before, latest_any = (
+        apt, tariffs, initials, month_readings, month_replacements, latest_before, latest_any, month_service_charges = (
             await _read_billing_snapshot_in_session(
                 s,
                 apartment_id,
@@ -570,6 +629,36 @@ async def calculate_billing(
             submitted=sew_submitted,
         )
 
+    if include_housing_services and current_readings is None and apt is not None:
+        housing_cfg = get_apartment_housing_services(apt)
+        for svc in ALL_HOUSING_SERVICES:
+            scfg = housing_cfg[svc]
+            charge_rec = month_service_charges.get(svc)
+            tariff_obj = tariffs.get(svc)
+            ref_amount = _round_to_rubles(Decimal(tariff_obj.rate)) if tariff_obj is not None else None
+            if not scfg["enabled"] and charge_rec is None:
+                continue
+            is_fixed = bool(scfg["fixed"])
+            if charge_rec is not None:
+                amount = int(charge_rec.amount)
+                submitted = True
+            elif is_fixed and scfg["enabled"]:
+                amount = ref_amount if ref_amount is not None else 0
+                submitted = ref_amount is not None
+            else:
+                amount = 0
+                submitted = False
+
+            res.housing_services[svc] = HousingServiceResult(
+                service_type=svc,
+                label=HOUSING_SERVICE_LABELS[svc],
+                short_label=HOUSING_SERVICE_SHORT_LABELS[svc],
+                fixed=is_fixed,
+                reference_amount=ref_amount,
+                amount=amount,
+                submitted=submitted,
+            )
+
     return res
 
 
@@ -589,7 +678,10 @@ def format_reading_notification(
     return f"{label}: {fmt_num(prev_val)} → <b>{fmt_num(new_val)}</b> {unit} (расход: {fmt_num(diff)} {unit})"
 
 
-async def calculate_apartment_statistics(apartment_id: int) -> dict:
+async def calculate_apartment_statistics(
+    apartment_id: int,
+    include_housing_services: bool = True,
+) -> dict:
     """Compute monthly billing series, available resources, and years for Statistics & Comparisons."""
     today = local_today()
     apt = await crud.get_apartment(apartment_id)
@@ -599,22 +691,39 @@ async def calculate_apartment_statistics(apartment_id: int) -> dict:
     enabled_meters = get_apartment_enabled_meters(apt)
     irrigation_mode = get_apartment_irrigation_mode(apt)
     raw_months = await crud.get_reading_months(apartment_id)
+    service_months = await crud.get_service_charge_months(apartment_id) if include_housing_services else []
 
-    month_set: set[tuple[int, int]] = set(raw_months)
+    month_set: set[tuple[int, int]] = set(raw_months) | set(service_months)
     month_set.add((today.year, today.month))
     sorted_months_desc = sorted(month_set, reverse=True)
 
     monthly_map: dict[str, dict] = {}
     seen_meters: set[str] = set(enabled_meters)
+    seen_services: set[str] = set()
+    if include_housing_services:
+        hcfg = get_apartment_housing_services(apt)
+        for svc in ALL_HOUSING_SERVICES:
+            if hcfg[svc]["enabled"]:
+                seen_services.add(svc)
     has_sewerage_anywhere = False
 
     for y, m in sorted_months_desc:
-        b = (await calculate_billing(apartment_id, year=y, month=m)).to_dict()
+        b = (
+            await calculate_billing(
+                apartment_id,
+                year=y,
+                month=m,
+                include_housing_services=include_housing_services,
+            )
+        ).to_dict()
         monthly_map[f"{y}-{m}"] = b
         for mt in (b.get("meters") or {}).keys():
             seen_meters.add(mt)
         if b.get("sewerage"):
             has_sewerage_anywhere = True
+        if include_housing_services:
+            for svc in (b.get("housing_services") or {}).keys():
+                seen_services.add(svc)
 
     # Build ordered list of available resources for per-resource yearly / all-time views
     available_resources: list[dict] = []
@@ -642,6 +751,15 @@ async def calculate_apartment_statistics(apartment_id: int) -> dict:
             "label": TARIFF_LABELS.get(SEWERAGE_TARIFF, "🚰 Водоотведение"),
             "unit": "м³",
         })
+    if include_housing_services:
+        for svc in ALL_HOUSING_SERVICES:
+            if svc in seen_services:
+                available_resources.append({
+                    "id": svc,
+                    "label": HOUSING_SERVICE_LABELS[svc],
+                    "unit": "₽",
+                    "is_service": True,
+                })
 
     years_set = {y for y, _ in sorted_months_desc}
     years_set.add(today.year)

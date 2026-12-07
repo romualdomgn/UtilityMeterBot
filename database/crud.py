@@ -13,6 +13,8 @@ from sqlalchemy import and_, delete, desc, extract, func, or_, select
 import config
 from database.models import (
     ALL_METERS,
+    ALL_EXTENDED_TARIFF_TYPES,
+    ALL_HOUSING_SERVICES,
     ALL_TARIFF_TYPES,
     Apartment,
     ApartmentUser,
@@ -25,6 +27,7 @@ from database.models import (
     MeterReading,
     MeterReplacement,
     SchedulerRun,
+    ServiceCharge,
     Tariff,
     User,
     serialize_enabled_meters,
@@ -47,6 +50,15 @@ ALLOWED_APARTMENT_FIELDS = frozenset({
     "water_submission_day",
     "electricity_submission_day",
     "gas_submission_day",
+    "kapremont_enabled",
+    "kapremont_fixed",
+    "kapremont_submission_day",
+    "garbage_enabled",
+    "garbage_fixed",
+    "garbage_submission_day",
+    "management_company_enabled",
+    "management_company_fixed",
+    "management_company_submission_day",
     "sort_order",
 })
 
@@ -573,15 +585,18 @@ async def get_latest_tariff(
 async def get_all_tariffs(
     apartment_id: int,
     as_of_date: datetime.date | None = None,
+    tariff_types: Iterable[str] | None = None,
 ) -> dict[str, Tariff | None]:
-    """Fetch latest effective tariff per meter in a single session and query."""
+    """Fetch latest effective tariff per type in a single session and query."""
     target_date = as_of_date or config.local_today()
-    result: dict[str, Tariff | None] = {mt: None for mt in ALL_TARIFF_TYPES}
+    types_tuple = tuple(tariff_types) if tariff_types is not None else ALL_TARIFF_TYPES
+    result: dict[str, Tariff | None] = {mt: None for mt in types_tuple}
     async with UnitOfWork() as s:
         res = await s.execute(
             select(Tariff)
             .where(
                 Tariff.apartment_id == apartment_id,
+                Tariff.tariff_type.in_(types_tuple),
                 Tariff.effective_from <= target_date,
             )
             .order_by(desc(Tariff.effective_from), desc(Tariff.id))
@@ -592,15 +607,74 @@ async def get_all_tariffs(
     return result
 
 
-async def get_tariff_history(apartment_id: int, limit: int = 50) -> list[Tariff]:
+async def get_tariff_history(
+    apartment_id: int,
+    limit: int = 50,
+    tariff_types: Iterable[str] | None = None,
+) -> list[Tariff]:
     async with UnitOfWork() as s:
+        stmt = select(Tariff).where(Tariff.apartment_id == apartment_id)
+        if tariff_types is not None:
+            stmt = stmt.where(Tariff.tariff_type.in_(tuple(tariff_types)))
         res = await s.execute(
-            select(Tariff)
-            .where(Tariff.apartment_id == apartment_id)
-            .order_by(desc(Tariff.effective_from), desc(Tariff.id))
-            .limit(limit)
+            stmt.order_by(desc(Tariff.effective_from), desc(Tariff.id)).limit(limit)
         )
         return list(res.scalars().all())
+
+
+async def has_service_charge_this_month(
+    apartment_id: int,
+    service_type: str,
+    today: datetime.date | None = None,
+) -> bool:
+    cur = today or config.local_today()
+    first_day = datetime.date(cur.year, cur.month, 1)
+    next_month = (
+        datetime.date(cur.year + 1, 1, 1)
+        if cur.month == 12
+        else datetime.date(cur.year, cur.month + 1, 1)
+    )
+    async with UnitOfWork() as s:
+        res = await s.execute(
+            select(ServiceCharge.id)
+            .where(
+                ServiceCharge.apartment_id == apartment_id,
+                ServiceCharge.service_type == service_type,
+                ServiceCharge.charge_date >= first_day,
+                ServiceCharge.charge_date < next_month,
+            )
+            .limit(1)
+        )
+        return res.scalar_one_or_none() is not None
+
+
+async def get_latest_service_charges(apartment_id: int) -> dict[str, int | None]:
+    """Return latest submitted integer ruble charge per housing service."""
+    result: dict[str, int | None] = {svc: None for svc in ALL_HOUSING_SERVICES}
+    async with UnitOfWork() as s:
+        res = await s.execute(
+            select(ServiceCharge)
+            .where(ServiceCharge.apartment_id == apartment_id)
+            .order_by(desc(ServiceCharge.charge_date), desc(ServiceCharge.id))
+        )
+        for row in res.scalars().all():
+            if row.service_type in result and result[row.service_type] is None:
+                result[row.service_type] = int(row.amount)
+    return result
+
+
+async def get_service_charge_months(apartment_id: int) -> list[tuple[int, int]]:
+    async with UnitOfWork() as s:
+        res = await s.execute(
+            select(
+                extract("year", ServiceCharge.charge_date).label("y"),
+                extract("month", ServiceCharge.charge_date).label("m"),
+            )
+            .where(ServiceCharge.apartment_id == apartment_id)
+            .distinct()
+            .order_by(desc("y"), desc("m"))
+        )
+        return [(int(row.y), int(row.m)) for row in res.all()]
 
 
 async def get_initial_reading(apartment_id: int, meter_type: str) -> InitialReading | None:

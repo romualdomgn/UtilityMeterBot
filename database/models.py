@@ -38,6 +38,16 @@ ALL_METERS = WATER_METERS + IRRIGATION_METERS + ELECTRICITY_METERS + GAS_METERS
 SEWERAGE_TARIFF = "sewerage"
 ALL_TARIFF_TYPES = ALL_METERS + (SEWERAGE_TARIFF,)
 
+SERVICE_KAPREMONT = "kapremont"
+SERVICE_GARBAGE = "garbage"
+SERVICE_MANAGEMENT_COMPANY = "management_company"
+ALL_HOUSING_SERVICES = (
+    SERVICE_KAPREMONT,
+    SERVICE_GARBAGE,
+    SERVICE_MANAGEMENT_COMPANY,
+)
+ALL_EXTENDED_TARIFF_TYPES = ALL_TARIFF_TYPES + ALL_HOUSING_SERVICES
+
 IRRIGATION_MODE_AFTER_COLD = "after_cold"
 IRRIGATION_MODE_PARALLEL = "parallel"
 IRRIGATION_MODES = (IRRIGATION_MODE_AFTER_COLD, IRRIGATION_MODE_PARALLEL)
@@ -110,9 +120,28 @@ METER_UNITS = {
     "gas": "м³",
 }
 
+HOUSING_SERVICE_LABELS = {
+    SERVICE_KAPREMONT: "🛠 Капремонт",
+    SERVICE_GARBAGE: "🗑 Вывоз мусора",
+    SERVICE_MANAGEMENT_COMPANY: "🏢 Управляющая компания",
+}
+
+HOUSING_SERVICE_PLAIN_LABELS = {
+    SERVICE_KAPREMONT: "Капремонт",
+    SERVICE_GARBAGE: "Вывоз мусора",
+    SERVICE_MANAGEMENT_COMPANY: "Управляющая компания",
+}
+
+HOUSING_SERVICE_SHORT_LABELS = {
+    SERVICE_KAPREMONT: "Капремонт",
+    SERVICE_GARBAGE: "Вывоз мусора",
+    SERVICE_MANAGEMENT_COMPANY: "УК",
+}
+
 TARIFF_LABELS = {
     **METER_LABELS,
     SEWERAGE_TARIFF: "🚰 Водоотведение",
+    **HOUSING_SERVICE_LABELS,
 }
 
 TARIFF_PLAIN_LABELS = {
@@ -342,6 +371,15 @@ class Apartment(Base):
     water_submission_day: Mapped[int | None] = mapped_column(Integer, nullable=True)
     electricity_submission_day: Mapped[int | None] = mapped_column(Integer, nullable=True)
     gas_submission_day: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    kapremont_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    kapremont_fixed: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    kapremont_submission_day: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    garbage_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    garbage_fixed: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    garbage_submission_day: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    management_company_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    management_company_fixed: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    management_company_submission_day: Mapped[int | None] = mapped_column(Integer, nullable=True)
     sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at: Mapped[datetime.datetime] = mapped_column(
         DateTime, default=utcnow_naive, nullable=False
@@ -364,6 +402,9 @@ class Apartment(Base):
         back_populates="apartment", cascade="all, delete-orphan"
     )
     meter_replacements: Mapped[list["MeterReplacement"]] = relationship(
+        back_populates="apartment", cascade="all, delete-orphan"
+    )
+    service_charges: Mapped[list["ServiceCharge"]] = relationship(
         back_populates="apartment", cascade="all, delete-orphan"
     )
 
@@ -544,3 +585,49 @@ class AuditLog(Base):
     created_at: Mapped[datetime.datetime] = mapped_column(
         DateTime, default=utcnow_naive, nullable=False
     )
+
+
+class ServiceCharge(Base):
+    """Monthly submitted charge (rounded integer rubles) for non-fixed housing services."""
+
+    __tablename__ = "service_charges"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    apartment_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("apartments.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    service_type: Mapped[str] = mapped_column(String(30), nullable=False, index=True)
+    amount: Mapped[int] = mapped_column(Integer, nullable=False)
+    submitted_by: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    charge_date: Mapped[datetime.date] = mapped_column(Date, nullable=False, index=True)
+    created_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime, default=utcnow_naive, nullable=False
+    )
+
+    apartment: Mapped[Apartment] = relationship(back_populates="service_charges")
+
+
+def get_apartment_housing_services(apt: Apartment | None) -> dict[str, dict]:
+    """Return normalized config for kapremont, garbage, and management_company."""
+    if apt is None:
+        return {
+            svc: {"enabled": False, "fixed": True, "submission_day": None}
+            for svc in ALL_HOUSING_SERVICES
+        }
+    return {
+        SERVICE_KAPREMONT: {
+            "enabled": bool(getattr(apt, "kapremont_enabled", False)),
+            "fixed": bool(getattr(apt, "kapremont_fixed", True)),
+            "submission_day": getattr(apt, "kapremont_submission_day", None),
+        },
+        SERVICE_GARBAGE: {
+            "enabled": bool(getattr(apt, "garbage_enabled", False)),
+            "fixed": bool(getattr(apt, "garbage_fixed", True)),
+            "submission_day": getattr(apt, "garbage_submission_day", None),
+        },
+        SERVICE_MANAGEMENT_COMPANY: {
+            "enabled": bool(getattr(apt, "management_company_enabled", False)),
+            "fixed": bool(getattr(apt, "management_company_fixed", True)),
+            "submission_day": getattr(apt, "management_company_submission_day", None),
+        },
+    }

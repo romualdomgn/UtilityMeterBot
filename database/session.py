@@ -43,6 +43,15 @@ APARTMENT_MIGRATIONS = (
     ("rent_reminder_enabled", "ALTER TABLE apartments ADD COLUMN rent_reminder_enabled BOOLEAN NOT NULL DEFAULT 0"),
     ("rent_reminder_mode", "ALTER TABLE apartments ADD COLUMN rent_reminder_mode VARCHAR(20)"),
     ("rent_reminder_days_after", "ALTER TABLE apartments ADD COLUMN rent_reminder_days_after INTEGER"),
+    ("kapremont_enabled", "ALTER TABLE apartments ADD COLUMN kapremont_enabled BOOLEAN NOT NULL DEFAULT 0"),
+    ("kapremont_fixed", "ALTER TABLE apartments ADD COLUMN kapremont_fixed BOOLEAN NOT NULL DEFAULT 1"),
+    ("kapremont_submission_day", "ALTER TABLE apartments ADD COLUMN kapremont_submission_day INTEGER"),
+    ("garbage_enabled", "ALTER TABLE apartments ADD COLUMN garbage_enabled BOOLEAN NOT NULL DEFAULT 0"),
+    ("garbage_fixed", "ALTER TABLE apartments ADD COLUMN garbage_fixed BOOLEAN NOT NULL DEFAULT 1"),
+    ("garbage_submission_day", "ALTER TABLE apartments ADD COLUMN garbage_submission_day INTEGER"),
+    ("management_company_enabled", "ALTER TABLE apartments ADD COLUMN management_company_enabled BOOLEAN NOT NULL DEFAULT 0"),
+    ("management_company_fixed", "ALTER TABLE apartments ADD COLUMN management_company_fixed BOOLEAN NOT NULL DEFAULT 1"),
+    ("management_company_submission_day", "ALTER TABLE apartments ADD COLUMN management_company_submission_day INTEGER"),
 )
 
 METER_READING_MIGRATIONS = (

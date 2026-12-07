@@ -101,6 +101,22 @@ const METER_META = [
 ];
 
 const WATER_GAS_METERS = METER_META.filter(m => m.group === "water" || m.group === "gas");
+const HOUSING_SERVICE_META = [
+  { id: "kapremont", label: "🛠 Капремонт", plain: "Капремонт", short: "Капремонт" },
+  { id: "garbage", label: "🗑 Вывоз мусора", plain: "Вывоз мусора", short: "Вывоз мусора" },
+  { id: "management_company", label: "🏢 Управляющая компания", plain: "Управляющая компания", short: "УК" },
+];
+const HOUSING_SERVICE_IDS = HOUSING_SERVICE_META.map(s => s.id);
+
+function getEnabledHousingServices(apt) {
+  if (!apt) return [];
+  return HOUSING_SERVICE_META.filter(s => Boolean(apt[`${s.id}_enabled`]));
+}
+
+function getNonFixedHousingServices(apt) {
+  if (!apt) return [];
+  return HOUSING_SERVICE_META.filter(s => Boolean(apt[`${s.id}_enabled`]) && !Boolean(apt[`${s.id}_fixed`]));
+}
 const ELECTRICITY_METER_META = METER_META.filter(m => m.group === "electricity");
 const MULTI_ELEC_IDS = ["t1", "t2", "t3"];
 const DEFAULT_NEW_METERS = ["cold_water", "hot_water", "t"];
@@ -714,7 +730,7 @@ async function loadBootstrap(applyUrlTab = false) {
       }
       const tabParam = params.get("tab");
       if (!requestedAptMissing) {
-        if (tabParam === "water" || tabParam === "electricity" || tabParam === "gas") {
+        if (tabParam === "water" || tabParam === "electricity" || tabParam === "gas" || (tabParam === "housing" && state.user?.role !== "tenant")) {
           state.activeTab = "submit";
           state.submitSubtab = tabParam;
         } else if (tabParam && ["dashboard", "apartments", "families", "history", "photo", "admin"].includes(tabParam)) {
@@ -1132,21 +1148,40 @@ function statisticsRowsHtml(billing, mode) {
     pushSewerageRow(billing.sewerage);
   }
 
+  if (mode === "cost" && billing?.housing_services) {
+    for (const hs of Object.values(billing.housing_services)) {
+      const hsSub = hs.fixed
+        ? (hs.submitted ? "Фиксированный тариф" : "Фиксированный тариф не задан")
+        : (hs.submitted ? "Подано" : "Не подано");
+      const hsRight = hs.submitted
+        ? `<div class="bold">${fmtNum(hs.amount)} ₽</div>`
+        : `<span class="small muted">0 ₽</span>`;
+      rows.push(`
+        <div class="table-row">
+          <div>
+            <div class="bold">${esc(hs.label)}</div>
+            <div class="small muted">${esc(hsSub)}</div>
+          </div>
+          ${hsRight}
+        </div>`);
+    }
+  }
+
   if (!rows.length) {
     return `<p class="muted center">За выбранный месяц нет данных.</p>`;
   }
 
   if (mode === "cost" && billing?.grand_total !== undefined && billing?.grand_total !== null) {
-    const totalLabel = billing.is_complete === false ? "💰 Итого (предв.)" : "💰 Итого";
     rows.push(`
       <div class="table-row stats-total-row">
-        <div class="bold">${totalLabel}</div>
+        <div class="bold">💰 Итого</div>
         <div class="bold">${fmtNum(billing.grand_total)} ₽</div>
       </div>`);
   }
 
-  const incompleteBanner = (billing?.is_complete === false && billing?.incomplete_reasons?.length)
-    ? `<div class="incomplete-banner">ℹ️ Предварительный расчёт: ${esc(billing.incomplete_reasons.join(", "))}</div>`
+  const filteredReasons = (billing?.incomplete_reasons || []).filter(r => r !== "не все показания поданы");
+  const incompleteBanner = filteredReasons.length
+    ? `<div class="incomplete-banner">ℹ️ Предварительный расчёт: ${esc(filteredReasons.join(", "))}</div>`
     : "";
 
   return rows.join("") + incompleteBanner;
@@ -1155,6 +1190,9 @@ function statisticsRowsHtml(billing, mode) {
 function _extractResourceEntry(billing, resourceId) {
   if (!billing) return null;
   if (resourceId === "sewerage") return billing.sewerage || null;
+  if (billing.housing_services && billing.housing_services[resourceId]) {
+    return { ...billing.housing_services[resourceId], is_service: true };
+  }
   return (billing.meters && billing.meters[resourceId]) || null;
 }
 
@@ -1195,6 +1233,7 @@ function renderYoYComparisonHtml(statsData, monthKey, mode) {
   const rows = [];
 
   for (const res of resources) {
+    if (res.is_service && mode !== "cost") continue;
     const cm = _extractResourceEntry(curBill, res.id);
     const pm = _extractResourceEntry(prevBill, res.id);
     if (!cm && !pm) continue;
@@ -1203,7 +1242,11 @@ function renderYoYComparisonHtml(statsData, monthKey, mode) {
     const unit = mode === "cost" ? "₽" : (res.unit || "");
 
     const getVal = (entry) => {
-      if (!entry || !entry.submitted || !entry.has_base) return null;
+      if (!entry || !entry.submitted) return null;
+      if (entry.is_service || res.is_service) {
+        return entry.cost ?? entry.amount ?? 0;
+      }
+      if (!entry.has_base) return null;
       if (mode === "cost") {
         if (isAfterColdIrr) return null;
         if (entry.has_tariff === false) return null;
@@ -1232,8 +1275,12 @@ function renderYoYComparisonHtml(statsData, monthKey, mode) {
   }
 
   if (mode === "cost") {
-    const pTot = prevBill && Object.values(prevBill.meters || {}).some(m => m.submitted) ? prevBill.grand_total : null;
-    const cTot = curBill && Object.values(curBill.meters || {}).some(m => m.submitted) ? curBill.grand_total : null;
+    const hasAnyBillData = (b) => Boolean(b && (
+      Object.values(b.meters || {}).some(m => m.submitted) ||
+      Object.values(b.housing_services || {}).some(s => s.submitted)
+    ));
+    const pTot = hasAnyBillData(prevBill) ? prevBill.grand_total : null;
+    const cTot = hasAnyBillData(curBill) ? curBill.grand_total : null;
     rows.push(`
       <div class="table-row stats-total-row">
         <div>
@@ -1300,8 +1347,18 @@ function renderResourceSeriesHtml(statsData, resourceId, scope, selectedYear, mo
   let totalCost = 0;
   let submittedCount = 0;
 
+  const isServiceRes = Boolean(resMeta.is_service);
   for (const e of entries) {
     const r = e.rec;
+    if (isServiceRes) {
+      if (r && r.submitted) {
+        submittedCount++;
+        const amt = r.cost ?? r.amount ?? 0;
+        totalCost += amt;
+        if (amt > maxVal) maxVal = amt;
+      }
+      continue;
+    }
     if (r && r.submitted && r.has_base) {
       submittedCount++;
       totalUnits += (r.consumption || 0);
@@ -1321,7 +1378,14 @@ function renderResourceSeriesHtml(statsData, resourceId, scope, selectedYear, mo
     let subline = "Нет данных";
     let barVal = 0;
 
-    if (r && r.submitted) {
+    if (isServiceRes) {
+      if (r && r.submitted) {
+        const amt = r.cost ?? r.amount ?? 0;
+        subline = r.fixed ? "Фиксированный тариф" : "Подано";
+        rightHtml = `<div class="bold">${fmtNum(amt)} ₽</div>`;
+        barVal = amt;
+      }
+    } else if (r && r.submitted) {
       if (!r.has_base) {
         subline = "Нет начального показания";
       } else if (mode === "cost") {
@@ -1365,12 +1429,16 @@ function renderResourceSeriesHtml(statsData, resourceId, scope, selectedYear, mo
   }).join("");
 
   const totalTitle = scope === "year" ? `Итого за ${selectedYear} год` : "Итого за весь период";
-  const totalValue = mode === "cost"
-    ? (isIrrAfterCold ? "в ХВС" : `${fmtNum(totalCost)} ₽`)
-    : `${fmtNum(totalUnits)} ${resMeta.unit}`;
-  const totalSub = mode === "cost"
-    ? `Расход: ${fmtNum(totalUnits)} ${resMeta.unit} · месяцев с данными: ${submittedCount}`
-    : (!isIrrAfterCold ? `Стоимость: ${fmtNum(totalCost)} ₽ · месяцев с данными: ${submittedCount}` : `Месяцев с данными: ${submittedCount}`);
+  const totalValue = isServiceRes
+    ? `${fmtNum(totalCost)} ₽`
+    : (mode === "cost"
+        ? (isIrrAfterCold ? "в ХВС" : `${fmtNum(totalCost)} ₽`)
+        : `${fmtNum(totalUnits)} ${resMeta.unit}`);
+  const totalSub = isServiceRes
+    ? `Месяцев с данными: ${submittedCount}`
+    : (mode === "cost"
+        ? `Расход: ${fmtNum(totalUnits)} ${resMeta.unit} · месяцев с данными: ${submittedCount}`
+        : (!isIrrAfterCold ? `Стоимость: ${fmtNum(totalCost)} ₽ · месяцев с данными: ${submittedCount}` : `Месяцев с данными: ${submittedCount}`));
 
   return `
     <div class="stats-scroll-box">${rowsHtml || '<p class="muted center">Нет данных.</p>'}</div>
@@ -1778,16 +1846,44 @@ function renderDashboard(root) {
   if (groups.includes("gas")) {
     statBoxes.push(`<div class="stat-box"><div class="label">🔥 Газ</div><div class="val">${fmtNum(billing.gas_total)} ₽</div></div>`);
   }
+  const housingServicesList = !isTenant ? Object.values(billing.housing_services || {}) : [];
+  for (const hs of housingServicesList) {
+    const boxLabel = hs.service_type === "management_company" ? "🏢 УК" : hs.label;
+    statBoxes.push(`<div class="stat-box"><div class="label">${esc(boxLabel)}</div><div class="val">${fmtNum(hs.amount)} ₽</div></div>`);
+  }
   const isTotalWide = statBoxes.length >= 2 && statBoxes.length % 2 === 0;
-  const totalLbl = billing.is_complete === false ? "💰 Итого (предв.)" : "💰 Итого";
-  statBoxes.push(`<div class="stat-box ${isTotalWide ? "stat-box-wide" : ""}"><div class="label">${totalLbl}</div><div class="val">${fmtNum(billing.grand_total)} ₽</div></div>`);
+  statBoxes.push(`<div class="stat-box ${isTotalWide ? "stat-box-wide" : ""}"><div class="label">💰 Итого</div><div class="val">${fmtNum(billing.grand_total)} ₽</div></div>`);
   const statGridClass = statBoxes.length >= 2 ? "grid-2" : "";
 
-  const quickButtons = [];
-  if (groups.includes("water")) quickButtons.push(`<button class="btn" id="quick-water">💧 Подать воду</button>`);
-  if (groups.includes("electricity")) quickButtons.push(`<button class="btn" id="quick-elec">⚡ Подать электричество</button>`);
-  if (groups.includes("gas")) quickButtons.push(`<button class="btn" id="quick-gas">🔥 Подать газ</button>`);
-  const quickGridClass = quickButtons.length === 3 ? "grid-3" : quickButtons.length === 2 ? "grid-2" : "";
+  const housingCardHtml = housingServicesList.length
+    ? `
+      <div class="card" id="housing-services-overview-card">
+        <h3>🏢 Капремонт, вывоз мусора, Управляющая компания</h3>
+        ${housingServicesList.map(hs => {
+          let subline;
+          if (hs.fixed) {
+            subline = hs.submitted ? "Фиксированный тариф" : "Фиксированный тариф не задан";
+          } else if (hs.submitted) {
+            subline = "Подано в этом месяце";
+          } else if (hs.reference_amount !== null && hs.reference_amount !== undefined) {
+            subline = `Ещё не подано (ориентир: ${fmtNum(hs.reference_amount)} ₽)`;
+          } else {
+            subline = "Ещё не подано";
+          }
+          const rightVal = hs.submitted
+            ? `<div class="bold">${fmtNum(hs.amount)} ₽</div>`
+            : `<span class="small muted">0 ₽</span>`;
+          return `
+            <div class="table-row">
+              <div>
+                <div class="bold">${esc(hs.label)}</div>
+                <div class="small muted">${esc(subline)}</div>
+              </div>
+              ${rightVal}
+            </div>`;
+        }).join("")}
+      </div>`
+    : "";
 
   const rented = isPropertyRented(apt);
   const statusPillHtml = !isTenant && rented
@@ -1801,8 +1897,9 @@ function renderDashboard(root) {
         : `📄 Договор: ${esc(apt.agreement_no || "—")} · ${fmtDate(apt.agreement_date_start)} — ${fmtDate(apt.agreement_date_finish)}`)
     : "";
 
-  const incompleteBannerHtml = (billing.is_complete === false && billing.incomplete_reasons?.length)
-    ? `<div class="incomplete-banner">ℹ️ Предварительный расчёт: ${esc(billing.incomplete_reasons.join(", "))}</div>`
+  const visibleIncompleteReasons = (billing.incomplete_reasons || []).filter(r => r !== "не все показания поданы");
+  const incompleteBannerHtml = visibleIncompleteReasons.length
+    ? `<div class="incomplete-banner">ℹ️ Предварительный расчёт: ${esc(visibleIncompleteReasons.join(", "))}</div>`
     : "";
 
   const showDashChips = state.apartments.length > 0 && (!isTenant || state.apartments.length > 1);
@@ -1834,10 +1931,10 @@ function renderDashboard(root) {
       <h3>📊 Расход за ${esc(billing.period_label)}</h3>
       ${rows || `<p class="small muted">Нет подключённых счётчиков.</p>`}
     </div>
+    ${housingCardHtml}
     <div class="card">
       <button type="button" class="btn btn-secondary" id="open-statistics">📈 Статистика</button>
     </div>
-    ${quickButtons.length ? `<div class="${quickGridClass}">${quickButtons.join("")}</div>` : ""}
   `;
 
   const dashChipsContainer = document.getElementById("dash-apt-chips-list");
@@ -1852,9 +1949,6 @@ function renderDashboard(root) {
   });
 
   document.getElementById("open-statistics")?.addEventListener("click", () => openStatistics());
-  document.getElementById("quick-water")?.addEventListener("click", () => { state.activeTab = "submit"; state.submitSubtab = "water"; renderTab(); });
-  document.getElementById("quick-elec")?.addEventListener("click", () => { state.activeTab = "submit"; state.submitSubtab = "electricity"; renderTab(); });
-  document.getElementById("quick-gas")?.addEventListener("click", () => { state.activeTab = "submit"; state.submitSubtab = "gas"; renderTab(); });
   mountAiHelpButton(root, "dashboard");
 }
 
@@ -1910,8 +2004,13 @@ function renderSubmit(root) {
   const { apartment: apt, prev_readings: prev, billing } = state.aptDetail;
   const tariffs = state.aptDetail.tariffs || {};
   const monthBaseInfo = state.aptDetail.month_base_info || {};
+  const isTenant = state.user.role === "tenant";
   const enabled = getEnabledMeters(apt);
-  const groups = getEnabledGroups(apt);
+  const nonFixedHousing = !isTenant ? getNonFixedHousingServices(apt) : [];
+  const groups = getEnabledGroups(apt).slice();
+  if (nonFixedHousing.length > 0) {
+    groups.push("housing");
+  }
   if (!groups.length) {
     root.innerHTML = `<div class="card center muted">Для этого объекта не выбрано ни одного счётчика.</div>`;
     mountAiHelpButton(root, "submit");
@@ -1921,19 +2020,153 @@ function renderSubmit(root) {
     state.submitSubtab = groups[0];
   }
 
-  const isTenant = state.user.role === "tenant";
   const elecBtnLabel = isTenant ? "✅ Сохранить показания электроэнергии" : "✅ Сохранить электричество";
 
   const groupDefs = {
     water: { label: "💧 Водомеры", btn: "✅ Сохранить показания воды", meters: METER_META.filter(m => m.group === "water" && enabled.includes(m.id)) },
     electricity: { label: "⚡ Электричество", btn: elecBtnLabel, meters: METER_META.filter(m => m.group === "electricity" && enabled.includes(m.id)) },
     gas: { label: "🔥 Газ", btn: "✅ Сохранить показания газа", meters: METER_META.filter(m => m.group === "gas" && enabled.includes(m.id)) },
+    housing: { label: "🏢 Капремонт / УК", btn: "✅ Сохранить суммы", meters: [] },
   };
 
   const activeGroup = groupDefs[state.submitSubtab];
+  const subtabsCls = groups.length >= 4 ? "subtabs subtabs-wrap" : "subtabs";
   const subtabsHtml = groups.length > 1
-    ? `<div class="subtabs">${groups.map(g => `<button class="subtab ${state.submitSubtab === g ? "active" : ""}" data-sub="${g}">${groupDefs[g].label}</button>`).join("")}</div>`
+    ? `<div class="${subtabsCls}">${groups.map(g => `<button class="subtab ${state.submitSubtab === g ? "active" : ""}" data-sub="${g}">${groupDefs[g].label}</button>`).join("")}</div>`
     : "";
+
+  if (state.submitSubtab === "housing") {
+    const hTariffs = state.aptDetail.housing_tariffs || {};
+    const hBilling = billing?.housing_services || {};
+    const hPrev = state.aptDetail.housing_prev_charges || {};
+
+    const hFieldsHtml = nonFixedHousing.map(svc => {
+      const refVal = hTariffs[svc.id] ?? hPrev[svc.id] ?? null;
+      const curRec = hBilling[svc.id];
+      const infoParts = [];
+      if (refVal !== null && refVal !== undefined) {
+        infoParts.push(`ориентир: <b>${fmtNum(refVal)} ₽</b>`);
+      } else {
+        infoParts.push("ориентир не задан");
+      }
+      if (curRec && curRec.submitted) {
+        infoParts.push(`в этом мес.: <b>${fmtNum(curRec.amount)} ₽</b>`);
+      }
+      const ph = refVal !== null && refVal !== undefined ? formatIntSpaces(refVal) : "Сумма в рублях";
+      return `
+        <div class="field">
+          <label>${esc(svc.label)} (${infoParts.join(" · ")})</label>
+          <input type="text" inputmode="decimal" autocomplete="off" id="in-hs-${svc.id}" placeholder="${esc(ph)}" />
+        </div>`;
+    }).join("");
+
+    root.innerHTML = `
+      <div class="card">
+        <h2>Подача показаний — ${esc(propShort(apt))}</h2>
+        ${subtabsHtml}
+        ${hFieldsHtml}
+        <div id="housing-preview" class="preview-box muted">Введите сумму в рублях (округляется до целых рублей).</div>
+        <button class="btn" id="btn-submit-housing" disabled>✅ Сохранить суммы</button>
+      </div>
+      <div class="card"><button class="btn btn-secondary" id="open-photo-btn">📷 Отправить фото счётчиков</button></div>
+    `;
+
+    root.querySelectorAll("[data-sub]").forEach(btn => {
+      btn.onclick = () => { state.submitSubtab = btn.dataset.sub; renderSubmit(root); };
+    });
+    document.getElementById("open-photo-btn")?.addEventListener("click", () => { state.activeTab = "photo"; renderTab(); });
+
+    const submitHBtn = document.getElementById("btn-submit-housing");
+    const previewEl = document.getElementById("housing-preview");
+    let hSubmitting = false;
+
+    const parseHousingAmount = (raw) => {
+      const s = String(raw ?? "").trim().replace(/[\s\u00A0\u202F]+/g, "").replace(",", ".");
+      if (!s) return { empty: true, ok: true, value: null };
+      if (!/^\d+(\.\d+)?$/.test(s)) return { empty: false, ok: false, error: "Введите неотрицательное число" };
+      const num = Number(s);
+      if (!Number.isFinite(num) || num < 0 || num > 100000000) return { empty: false, ok: false, error: "Некорректная сумма" };
+      return { empty: false, ok: true, value: Math.round(num), rawStr: s };
+    };
+
+    const updateHousingPreview = () => {
+      if (hSubmitting) return;
+      const parts = [];
+      let sum = 0;
+      for (const svc of nonFixedHousing) {
+        const el = document.getElementById(`in-hs-${svc.id}`);
+        const p = parseHousingAmount(el?.value);
+        el?.classList.toggle("input-error", !p.empty && !p.ok);
+        if (p.empty) continue;
+        if (!p.ok) {
+          if (previewEl) previewEl.innerHTML = `<span class="inline-error">${esc(svc.plain)}: ${esc(p.error)}</span>`;
+          if (submitHBtn) submitHBtn.disabled = true;
+          return;
+        }
+        parts.push(`${svc.short}: <b>${fmtNum(p.value)} ₽</b>`);
+        sum += p.value;
+      }
+      if (!parts.length) {
+        if (previewEl) previewEl.textContent = "Введите сумму в рублях (округляется до целых рублей).";
+        if (submitHBtn) submitHBtn.disabled = true;
+        return;
+      }
+      if (previewEl) previewEl.innerHTML = `К сохранению: ${parts.join(" · ")}<br>Итого по вводу: <b>${fmtNum(sum)} ₽</b>`;
+      if (submitHBtn) submitHBtn.disabled = false;
+    };
+
+    nonFixedHousing.forEach(svc => {
+      document.getElementById(`in-hs-${svc.id}`)?.addEventListener("input", updateHousingPreview);
+    });
+
+    const sendHousingCharges = async (payload, force = false) => {
+      hSubmitting = true;
+      if (submitHBtn) submitHBtn.disabled = true;
+      try {
+        const res = await api(`/api/apartments/${apt.id}/readings/housing`, {
+          method: "POST",
+          body: { ...payload, force },
+        });
+        if (res.needs_confirm) {
+          hSubmitting = false;
+          if (submitHBtn) submitHBtn.disabled = false;
+          openModal("⚠️ Повторное внесение за этот месяц", `<p>${esc(res.warning)}</p>`, [
+            {
+              label: "Сохранить",
+              onClick: () => sendHousingCharges(payload, true),
+            },
+            { label: "Отмена", cls: "btn-secondary" },
+          ]);
+          return;
+        }
+        showToast("✅ Суммы сохранены");
+        await loadApartmentDetail(apt.id);
+        if (state.selectedAptId === apt.id && state.activeTab === "submit") {
+          state.activeTab = "dashboard";
+          await renderTab();
+        }
+      } catch (err) {
+        showToast("❌ " + err.message, "error");
+        hSubmitting = false;
+        updateHousingPreview();
+      }
+    };
+
+    submitHBtn.onclick = () => {
+      if (hSubmitting) return;
+      const payload = {};
+      for (const svc of nonFixedHousing) {
+        const p = parseHousingAmount(document.getElementById(`in-hs-${svc.id}`)?.value);
+        if (p.empty) continue;
+        if (!p.ok) return showToast(`${svc.plain}: ${p.error}`, "error");
+        payload[svc.id] = p.rawStr;
+      }
+      if (!Object.keys(payload).length) return showToast("Введите хотя бы одну сумму", "error");
+      sendHousingCharges(payload, false);
+    };
+    mountAiHelpButton(root, "submit");
+    return;
+  }
 
   const isIrrAfterCold = apt.irrigation_mode === "after_cold";
   const fieldsHtml = activeGroup.meters.map(m => {
@@ -3173,25 +3406,38 @@ function openSubmissionDaysModal(aptId) {
   const hasWaterAny = checked.has("cold_water") || checked.has("hot_water") || checked.has("irrigation");
   const hasE = checked.has("t") || checked.has("t1") || checked.has("t2") || checked.has("t3");
   const hasG = checked.has("gas");
+  const enabledHousing = getEnabledHousingServices(apt);
 
-  if (!hasWaterAny && !hasE && !hasG) {
-    return showToast("Сначала выберите хотя бы один счётчик для объекта", "error");
+  if (!hasWaterAny && !hasE && !hasG && !enabledHousing.length) {
+    return showToast("Сначала выберите хотя бы один счётчик или услугу для объекта", "error");
   }
 
+  const housingDayFields = enabledHousing.map(svc => {
+    const val = apt[`${svc.id}_submission_day`] ?? "";
+    return `<div class="field"><label>${esc(svc.label)}</label><input type="number" min="1" max="31" id="m-hday-${svc.id}" placeholder="1–31" value="${val}" /></div>`;
+  }).join("");
+
   const bodyHtml = `
-    <p class="small muted">Выберите день отправки показаний счётчиков (с 1 по 31 число)</p>
+    <p class="small muted">Выберите день отправки показаний счётчиков (с 1 по 31 число) и напоминаний по услугам. Если на один день назначено несколько напоминаний, придёт одно общее сообщение.</p>
     <div class="mt-8">
       ${hasWaterAny ? `<div class="field"><label>💧 Вода</label><input type="number" min="1" max="31" id="m-wday" placeholder="1–31" value="${apt.water_submission_day ?? ""}" /></div>` : ""}
       ${hasE ? `<div class="field"><label>⚡ Электричество</label><input type="number" min="1" max="31" id="m-eday" placeholder="1–31" value="${apt.electricity_submission_day ?? ""}" /></div>` : ""}
       ${hasG ? `<div class="field"><label>🔥 Газ</label><input type="number" min="1" max="31" id="m-gday" placeholder="1–31" value="${apt.gas_submission_day ?? ""}" /></div>` : ""}
+      ${housingDayFields}
     </div>
   `;
 
-  const readSnap = () => JSON.stringify({
-    w: hasWaterAny ? (document.getElementById("m-wday")?.value || "").trim() : null,
-    e: hasE ? (document.getElementById("m-eday")?.value || "").trim() : null,
-    g: hasG ? (document.getElementById("m-gday")?.value || "").trim() : null,
-  });
+  const readSnap = () => {
+    const snap = {
+      w: hasWaterAny ? (document.getElementById("m-wday")?.value || "").trim() : null,
+      e: hasE ? (document.getElementById("m-eday")?.value || "").trim() : null,
+      g: hasG ? (document.getElementById("m-gday")?.value || "").trim() : null,
+    };
+    for (const svc of enabledHousing) {
+      snap[svc.id] = (document.getElementById(`m-hday-${svc.id}`)?.value || "").trim();
+    }
+    return JSON.stringify(snap);
+  };
 
   openModal(`📅 Дни подачи показаний — ${propShort(apt)}`, bodyHtml, [
     {
@@ -3212,6 +3458,10 @@ function openSubmissionDaysModal(aptId) {
           const v = (document.getElementById("m-gday")?.value || "").trim();
           body.gas_submission_day = v ? Number(v) : null;
         }
+        for (const svc of enabledHousing) {
+          const v = (document.getElementById(`m-hday-${svc.id}`)?.value || "").trim();
+          body[`${svc.id}_submission_day`] = v ? Number(v) : null;
+        }
         try {
           await api(`/api/apartments/${aptId}/settings`, { method: "PUT", body });
           showToast("✅ Дни подачи сохранены");
@@ -3226,7 +3476,7 @@ function openSubmissionDaysModal(aptId) {
         }
       },
     },
-    { label: "Отмена", cls: "btn-secondary" },
+    { label: "Назад", cls: "btn-secondary" },
   ]);
 
   const initialSnap = readSnap();
@@ -3234,7 +3484,7 @@ function openSubmissionDaysModal(aptId) {
   const updateDirty = () => {
     if (saveBtn) saveBtn.disabled = readSnap() === initialSnap;
   };
-  ["m-wday", "m-eday", "m-gday"].forEach(id => {
+  ["m-wday", "m-eday", "m-gday", ...enabledHousing.map(s => `m-hday-${s.id}`)].forEach(id => {
     const el = document.getElementById(id);
     el?.addEventListener("input", updateDirty);
     el?.addEventListener("change", updateDirty);
@@ -3258,40 +3508,52 @@ function _formatTariffPeriod(item) {
   return `с ${fromStr} — действует`;
 }
 
-function openAddHistoricalTariffModal(aptId) {
+function openAddHistoricalTariffModal(aptId, category = "meters") {
   const apt = state.aptDetail?.apartment;
   if (!apt || apt.id !== aptId) return;
 
-  const checked = new Set(getEnabledMeters(apt));
-  const hasDomW = checked.has("cold_water") || checked.has("hot_water");
-  const isIrrAfterCold = (apt.irrigation_mode || "parallel") === "after_cold";
-
+  const isHousing = category === "housing";
   const now = new Date();
   const prevMonthDate = new Date(now.getFullYear(), now.getMonth() - 1, 1);
   const defYear = prevMonthDate.getFullYear();
   const defMonth = prevMonthDate.getMonth() + 1;
 
   const fields = [];
-  for (const m of METER_META.filter(x => x.id === "cold_water" || x.id === "hot_water")) {
-    if (checked.has(m.id)) {
-      fields.push(`<div class="field"><label>${esc(m.tariffLabel)}</label><input type="text" inputmode="decimal" id="ht-${m.id}" placeholder="Не изменять" /></div>`);
+  const fieldIds = [];
+  if (isHousing) {
+    for (const svc of HOUSING_SERVICE_META) {
+      fields.push(`<div class="field"><label>${esc(svc.label)} (₽/мес)</label><input type="text" inputmode="decimal" id="ht-${svc.id}" placeholder="Не изменять" /></div>`);
+      fieldIds.push(svc.id);
     }
-  }
-  if (hasDomW) {
-    fields.push(`<div class="field"><label>🚰 Водоотведение (руб/м³)</label><input type="text" inputmode="decimal" id="ht-sewerage" placeholder="Не изменять" /></div>`);
-  }
-  if (checked.has("irrigation") && !isIrrAfterCold) {
-    const m = METER_META.find(x => x.id === "irrigation");
-    fields.push(`<div class="field"><label>${esc(m.tariffLabel)}</label><input type="text" inputmode="decimal" id="ht-${m.id}" placeholder="Не изменять" /></div>`);
-  }
-  for (const m of METER_META.filter(x => x.group !== "water")) {
-    if (checked.has(m.id)) {
+  } else {
+    const checked = new Set(getEnabledMeters(apt));
+    const hasDomW = checked.has("cold_water") || checked.has("hot_water");
+    const isIrrAfterCold = (apt.irrigation_mode || "parallel") === "after_cold";
+    for (const m of METER_META.filter(x => x.id === "cold_water" || x.id === "hot_water")) {
+      if (checked.has(m.id)) {
+        fields.push(`<div class="field"><label>${esc(m.tariffLabel)}</label><input type="text" inputmode="decimal" id="ht-${m.id}" placeholder="Не изменять" /></div>`);
+        fieldIds.push(m.id);
+      }
+    }
+    if (hasDomW) {
+      fields.push(`<div class="field"><label>🚰 Водоотведение (руб/м³)</label><input type="text" inputmode="decimal" id="ht-sewerage" placeholder="Не изменять" /></div>`);
+      fieldIds.push("sewerage");
+    }
+    if (checked.has("irrigation") && !isIrrAfterCold) {
+      const m = METER_META.find(x => x.id === "irrigation");
       fields.push(`<div class="field"><label>${esc(m.tariffLabel)}</label><input type="text" inputmode="decimal" id="ht-${m.id}" placeholder="Не изменять" /></div>`);
+      fieldIds.push(m.id);
+    }
+    for (const m of METER_META.filter(x => x.group !== "water")) {
+      if (checked.has(m.id)) {
+        fields.push(`<div class="field"><label>${esc(m.tariffLabel)}</label><input type="text" inputmode="decimal" id="ht-${m.id}" placeholder="Не изменять" /></div>`);
+        fieldIds.push(m.id);
+      }
     }
   }
 
   const bodyHtml = `
-    <p class="small muted">Укажите месяц и год начала действия тарифа за прошлый период. Окончанием его действия автоматически станет дата начала следующего тарифа по этому ресурсу.</p>
+    <p class="small muted">Укажите месяц и год начала действия тарифа за прошлый период. Окончанием его действия автоматически станет дата начала следующего тарифа по этой позиции.</p>
     <div class="field mt-8">
       <label>📅 Начало действия тарифа</label>
       <div class="month-year-grid">
@@ -3299,7 +3561,7 @@ function openAddHistoricalTariffModal(aptId) {
         <select id="ht-year">${buildYearOptions(defYear, 2010, now.getFullYear())}</select>
       </div>
     </div>
-    <div class="grid-2">${fields.join("") || '<p class="small muted">Нет подключённых счётчиков.</p>'}</div>
+    <div class="${isHousing ? "" : "grid-2"}">${fields.join("") || '<p class="small muted">Нет подключённых позиций.</p>'}</div>
   `;
 
   openModal(`➕ Тариф за прошлый период — ${propShort(apt)}`, bodyHtml, [
@@ -3311,15 +3573,11 @@ function openAddHistoricalTariffModal(aptId) {
         const year = Number(document.getElementById("ht-year")?.value);
         const month = Number(document.getElementById("ht-month")?.value);
         const tariffsPayload = {};
-        for (const m of METER_META) {
-          const el = document.getElementById(`ht-${m.id}`);
+        for (const fid of fieldIds) {
+          const el = document.getElementById(`ht-${fid}`);
           if (!el) continue;
           const val = el.value.trim();
-          if (val) tariffsPayload[m.id] = val;
-        }
-        const sewEl = document.getElementById("ht-sewerage");
-        if (sewEl && sewEl.value.trim()) {
-          tariffsPayload.sewerage = sewEl.value.trim();
+          if (val) tariffsPayload[fid] = val;
         }
         if (!Object.keys(tariffsPayload).length) {
           showToast("Введите хотя бы один тариф", "error");
@@ -3333,7 +3591,7 @@ function openAddHistoricalTariffModal(aptId) {
           showToast("✅ Исторический тариф сохранён");
           await loadApartmentDetail(aptId);
           closeModal(true);
-          openTariffHistoryModal(aptId);
+          openTariffHistoryModal(aptId, false, category);
           return false;
         } catch (err) {
           showToast("❌ " + err.message, "error");
@@ -3342,11 +3600,11 @@ function openAddHistoricalTariffModal(aptId) {
       },
     },
     {
-      label: "← Назад к истории",
+      label: "Назад",
       cls: "btn-secondary",
       onClick: () => {
         closeModal(true);
-        openTariffHistoryModal(aptId);
+        openTariffHistoryModal(aptId, false, category);
         return false;
       },
     },
@@ -3354,23 +3612,15 @@ function openAddHistoricalTariffModal(aptId) {
 
   const saveBtn = document.getElementById("modal-save-hist-tariffs");
   const updateReady = () => {
-    let anyFilled = Boolean((document.getElementById("ht-sewerage")?.value || "").trim());
-    if (!anyFilled) {
-      for (const m of METER_META) {
-        if ((document.getElementById(`ht-${m.id}`)?.value || "").trim()) {
-          anyFilled = true;
-          break;
-        }
-      }
-    }
+    const anyFilled = fieldIds.some(fid => Boolean((document.getElementById(`ht-${fid}`)?.value || "").trim()));
     if (saveBtn) saveBtn.disabled = !anyFilled;
   };
-  ["ht-sewerage", ...METER_META.map(m => `ht-${m.id}`)].forEach(id => {
-    document.getElementById(id)?.addEventListener("input", updateReady);
+  fieldIds.forEach(fid => {
+    document.getElementById(`ht-${fid}`)?.addEventListener("input", updateReady);
   });
 }
 
-function openEditTariffEntryModal(aptId, item) {
+function openEditTariffEntryModal(aptId, item, category = "meters") {
   const apt = state.aptDetail?.apartment;
   if (!apt || apt.id !== aptId || !item) return;
 
@@ -3380,7 +3630,7 @@ function openEditTariffEntryModal(aptId, item) {
   const initRateStr = String(item.rate ?? "");
 
   const bodyHtml = `
-    <p class="small muted">Ресурс: <b>${esc(item.label)}</b></p>
+    <p class="small muted">Позиция: <b>${esc(item.label)}</b></p>
     <div class="field mt-8">
       <label>📅 Начало действия тарифа</label>
       <div class="month-year-grid">
@@ -3421,7 +3671,7 @@ function openEditTariffEntryModal(aptId, item) {
           showToast("✅ Тариф обновлён");
           await loadApartmentDetail(aptId);
           closeModal(true);
-          openTariffHistoryModal(aptId, true);
+          openTariffHistoryModal(aptId, true, category);
           return false;
         } catch (err) {
           showToast("❌ " + err.message, "error");
@@ -3430,11 +3680,11 @@ function openEditTariffEntryModal(aptId, item) {
       },
     },
     {
-      label: "← Назад к истории",
+      label: "Назад",
       cls: "btn-secondary",
       onClick: () => {
         closeModal(true);
-        openTariffHistoryModal(aptId, true);
+        openTariffHistoryModal(aptId, true, category);
         return false;
       },
     },
@@ -3451,11 +3701,12 @@ function openEditTariffEntryModal(aptId, item) {
   document.getElementById("et-eff-year")?.addEventListener("change", updateDirty);
 }
 
-async function openTariffHistoryModal(aptId, initialEditMode = false) {
+async function openTariffHistoryModal(aptId, initialEditMode = false, category = "meters") {
   const apt = state.aptDetail?.apartment;
   if (!apt || apt.id !== aptId) return;
+  const isHousing = category === "housing";
   try {
-    const res = await api(`/api/apartments/${aptId}/tariffs/history`);
+    const res = await api(`/api/apartments/${aptId}/tariffs/history?category=${encodeURIComponent(category)}`);
     const items = Array.isArray(res.items) ? res.items : [];
     const itemsById = new Map(items.map(i => [i.id, i]));
     let editMode = Boolean(initialEditMode) && items.length > 0;
@@ -3468,7 +3719,7 @@ async function openTariffHistoryModal(aptId, initialEditMode = false) {
               <div class="small muted">${esc(_formatTariffPeriod(i))}</div>
             </div>
             <div class="tariff-hist-right">
-              <b class="tariff-hist-rate">${fmtNum(i.rate)} ₽</b>
+              <b class="tariff-hist-rate">${fmtNum(isHousing ? Math.round(i.rate) : i.rate)} ₽</b>
               <div class="tariff-hist-actions ${editMode ? "" : "hidden"}">
                 <button type="button" class="btn btn-secondary btn-xs edit-tariff-hist-btn" data-tid="${i.id}" title="Редактировать" aria-label="Редактировать">✏️</button>
                 <button type="button" class="btn btn-danger btn-xs del-tariff-hist-btn" data-tid="${i.id}" title="Удалить" aria-label="Удалить">🗑</button>
@@ -3497,7 +3748,8 @@ async function openTariffHistoryModal(aptId, initialEditMode = false) {
         onClick: () => {
           haptic("light");
           closeModal(true);
-          openTariffsModal(aptId);
+          if (isHousing) openHousingServicesModal(aptId);
+          else openTariffsModal(aptId);
           return false;
         },
       },
@@ -3520,7 +3772,7 @@ async function openTariffHistoryModal(aptId, initialEditMode = false) {
     document.getElementById("btn-add-hist-tariff")?.addEventListener("click", () => {
       haptic("light");
       closeModal(true);
-      openAddHistoricalTariffModal(aptId);
+      openAddHistoricalTariffModal(aptId, category);
     });
 
     document.querySelectorAll("#tariff-hist-list .edit-tariff-hist-btn").forEach(btn => {
@@ -3529,7 +3781,7 @@ async function openTariffHistoryModal(aptId, initialEditMode = false) {
         if (!item) return;
         haptic("light");
         closeModal(true);
-        openEditTariffEntryModal(aptId, item);
+        openEditTariffEntryModal(aptId, item, category);
       });
     });
 
@@ -3540,7 +3792,7 @@ async function openTariffHistoryModal(aptId, initialEditMode = false) {
         haptic("light");
         closeModal(true);
         openModal("🗑 Удалить тариф?", `
-          <p>Удалить запись тарифа <b>${esc(item.label)}</b> (${fmtNum(item.rate)} ₽, ${esc(_formatTariffPeriod(item))})?</p>
+          <p>Удалить запись тарифа <b>${esc(item.label)}</b> (${fmtNum(isHousing ? Math.round(item.rate) : item.rate)} ₽, ${esc(_formatTariffPeriod(item))})?</p>
           <p class="small muted">Расчёты за соответствующие месяцы будут пересчитаны по оставшимся тарифам.</p>
         `, [
           {
@@ -3552,7 +3804,7 @@ async function openTariffHistoryModal(aptId, initialEditMode = false) {
                 showToast("✅ Тариф удалён");
                 await loadApartmentDetail(aptId);
                 closeModal(true);
-                openTariffHistoryModal(aptId, true);
+                openTariffHistoryModal(aptId, true, category);
                 return false;
               } catch (err) {
                 showToast("❌ " + err.message, "error");
@@ -3561,11 +3813,11 @@ async function openTariffHistoryModal(aptId, initialEditMode = false) {
             },
           },
           {
-            label: "Отмена",
+            label: "Назад",
             cls: "btn-secondary",
             onClick: () => {
               closeModal(true);
-              openTariffHistoryModal(aptId, true);
+              openTariffHistoryModal(aptId, true, category);
               return false;
             },
           },
@@ -3575,6 +3827,163 @@ async function openTariffHistoryModal(aptId, initialEditMode = false) {
   } catch (err) {
     showToast("❌ " + err.message, "error");
   }
+}
+
+function openHousingServicesModal(aptId) {
+  const apt = state.aptDetail?.apartment;
+  if (!apt || apt.id !== aptId) return;
+  const hTariffs = state.aptDetail?.housing_tariffs || {};
+  const hDates = state.aptDetail?.housing_tariff_effective_from || {};
+
+  const activeIsoDates = Object.values(hDates).filter(Boolean).sort();
+  const latestEffIso = activeIsoDates.length ? activeIsoDates[activeIsoDates.length - 1] : null;
+  const now = new Date();
+  let initEffYear = now.getFullYear();
+  let initEffMonth = now.getMonth() + 1;
+  let currentEffHint = "";
+  if (latestEffIso) {
+    const [ey, em] = latestEffIso.split("-").map(Number);
+    if (ey && em) {
+      initEffYear = ey;
+      initEffMonth = em;
+      currentEffHint = `Текущие значения действуют с ${MONTH_FULL_RU[em]} ${ey}. При смене выберите новый месяц и год — прежние сохранятся в истории.`;
+    }
+  }
+
+  const cardsHtml = HOUSING_SERVICE_META.map(svc => {
+    const isEnabled = Boolean(apt[`${svc.id}_enabled`]);
+    const isFixed = apt[`${svc.id}_fixed`] !== false;
+    const rateVal = hTariffs[svc.id] !== null && hTariffs[svc.id] !== undefined ? String(hTariffs[svc.id]) : "";
+    return `
+      <div class="housing-service-card">
+        <label class="housing-service-head">
+          <input type="checkbox" id="hs-en-${svc.id}" ${isEnabled ? "checked" : ""} />
+          <span>${esc(svc.label)}</span>
+        </label>
+        <div id="hs-body-${svc.id}" class="housing-service-body ${isEnabled ? "" : "hidden"}">
+          <div class="field" style="margin-bottom:0">
+            <label id="hs-rate-lbl-${svc.id}">${isFixed ? "Сумма в месяц (₽)" : "Ориентир суммы в месяц (₽)"}</label>
+            <input type="text" inputmode="decimal" id="hs-rate-${svc.id}" value="${esc(rateVal)}" placeholder="Например: 1500" />
+          </div>
+          <label class="housing-fixed-row">
+            <span>Фиксированный тариф</span>
+            <span class="toggle-switch">
+              <input type="checkbox" id="hs-fix-${svc.id}" ${isFixed ? "checked" : ""} />
+              <span class="toggle-slider"></span>
+            </span>
+          </label>
+          <div id="hs-fix-hint-${svc.id}" class="small muted">${isFixed ? "Каждый месяц автоматически начисляется указанная сумма." : "Услуга появится в разделе «💧 Подать», а введённая сумма будет показана как ориентир."}</div>
+        </div>
+      </div>`;
+  }).join("");
+
+  const bodyHtml = `
+    <div style="margin-bottom:10px">
+      <button type="button" class="btn btn-secondary" id="btn-housing-tariff-hist">📋 История тарифов</button>
+    </div>
+    <div class="field">
+      <label>📅 Начало действия тарифа</label>
+      <div class="month-year-grid">
+        <select id="hs-eff-month">${buildMonthOptions(initEffMonth)}</select>
+        <select id="hs-eff-year">${buildYearOptions(initEffYear, 2010, now.getFullYear() + 1)}</select>
+      </div>
+      ${currentEffHint ? `<div class="small muted">${esc(currentEffHint)}</div>` : ""}
+    </div>
+    ${cardsHtml}
+  `;
+
+  const readSnap = () => {
+    const snap = {
+      eff_m: String(document.getElementById("hs-eff-month")?.value || ""),
+      eff_y: String(document.getElementById("hs-eff-year")?.value || ""),
+    };
+    for (const svc of HOUSING_SERVICE_META) {
+      snap[`${svc.id}_en`] = Boolean(document.getElementById(`hs-en-${svc.id}`)?.checked);
+      snap[`${svc.id}_fix`] = Boolean(document.getElementById(`hs-fix-${svc.id}`)?.checked);
+      snap[`${svc.id}_rate`] = (document.getElementById(`hs-rate-${svc.id}`)?.value || "").trim().replace(",", ".");
+    }
+    return JSON.stringify(snap);
+  };
+
+  openModal(`🏢 Капремонт, вывоз мусора, УК — ${propShort(apt)}`, bodyHtml, [
+    {
+      id: "modal-save-housing-services",
+      label: "💾 Сохранить",
+      disabled: true,
+      onClick: async () => {
+        const payload = {
+          effective_year: Number(document.getElementById("hs-eff-year")?.value),
+          effective_month: Number(document.getElementById("hs-eff-month")?.value),
+        };
+        for (const svc of HOUSING_SERVICE_META) {
+          const en = Boolean(document.getElementById(`hs-en-${svc.id}`)?.checked);
+          const fix = Boolean(document.getElementById(`hs-fix-${svc.id}`)?.checked);
+          const rawRate = (document.getElementById(`hs-rate-${svc.id}`)?.value || "").trim();
+          payload[`${svc.id}_enabled`] = en;
+          payload[`${svc.id}_fixed`] = fix;
+          if (en && rawRate) {
+            payload[`${svc.id}_rate`] = rawRate;
+          }
+        }
+        try {
+          await api(`/api/apartments/${aptId}/housing-services`, {
+            method: "PUT",
+            body: payload,
+          });
+          showToast("✅ Настройки услуг сохранены");
+          const me = await api("/api/me");
+          state.apartments = me.apartments;
+          renderAptSelector();
+          await loadApartmentDetail(aptId);
+          await renderTab();
+        } catch (err) {
+          showToast("❌ " + err.message, "error");
+          return false;
+        }
+      },
+    },
+    { label: "Назад", cls: "btn-secondary" },
+  ]);
+
+  const initialSnap = readSnap();
+  const saveBtn = document.getElementById("modal-save-housing-services");
+  const updateDirty = () => {
+    if (saveBtn) saveBtn.disabled = readSnap() === initialSnap;
+  };
+
+  for (const svc of HOUSING_SERVICE_META) {
+    const enCb = document.getElementById(`hs-en-${svc.id}`);
+    const bodyEl = document.getElementById(`hs-body-${svc.id}`);
+    const fixCb = document.getElementById(`hs-fix-${svc.id}`);
+    const rateEl = document.getElementById(`hs-rate-${svc.id}`);
+    const rateLbl = document.getElementById(`hs-rate-lbl-${svc.id}`);
+    const fixHint = document.getElementById(`hs-fix-hint-${svc.id}`);
+
+    enCb?.addEventListener("change", () => {
+      haptic("light");
+      bodyEl?.classList.toggle("hidden", !enCb.checked);
+      updateDirty();
+    });
+    fixCb?.addEventListener("change", () => {
+      haptic("light");
+      if (rateLbl) rateLbl.textContent = fixCb.checked ? "Сумма в месяц (₽)" : "Ориентир суммы в месяц (₽)";
+      if (fixHint) {
+        fixHint.textContent = fixCb.checked
+          ? "Каждый месяц автоматически начисляется указанная сумма."
+          : "Услуга появится в разделе «💧 Подать», а введённая сумма будет показана как ориентир.";
+      }
+      updateDirty();
+    });
+    rateEl?.addEventListener("input", updateDirty);
+  }
+  document.getElementById("hs-eff-month")?.addEventListener("change", updateDirty);
+  document.getElementById("hs-eff-year")?.addEventListener("change", updateDirty);
+
+  document.getElementById("btn-housing-tariff-hist")?.addEventListener("click", () => {
+    haptic("light");
+    closeModal(true);
+    openTariffHistoryModal(aptId, false, "housing");
+  });
 }
 
 function openTariffsModal(aptId) {
@@ -3697,7 +4106,7 @@ function openTariffsModal(aptId) {
         }
       },
     },
-    { label: "Отмена", cls: "btn-secondary" },
+    { label: "Назад", cls: "btn-secondary" },
   ]);
 
   const initialSnap = readSnap();
@@ -3733,7 +4142,7 @@ function openTariffsModal(aptId) {
 
   document.getElementById("btn-tariff-hist")?.addEventListener("click", () => {
     closeModal(true);
-    openTariffHistoryModal(aptId);
+    openTariffHistoryModal(aptId, false, "meters");
   });
 }
 
@@ -4530,6 +4939,10 @@ function renderApartments(root) {
             <span>💰 Тарифы</span>
             <span class="settings-menu-arrow">›</span>
           </button>
+          <button type="button" class="btn btn-secondary settings-menu-btn" id="btn-open-housing-services">
+            <span>🏢 Капремонт, вывоз мусора, УК</span>
+            <span class="settings-menu-arrow">›</span>
+          </button>
           <button type="button" class="btn btn-secondary settings-menu-btn" id="btn-open-enabled-meters">
             <span id="lbl-open-enabled-meters">🚰 Имеющиеся счётчики воды и газа ${curMeta.inLocative}</span>
             <span class="settings-menu-arrow">›</span>
@@ -4714,6 +5127,7 @@ function renderApartments(root) {
     document.getElementById("btn-open-days")?.addEventListener("click", () => openSubmissionDaysModal(apt.id));
     document.getElementById("btn-open-notifications")?.addEventListener("click", () => openNotificationSettingsModal(apt.id));
     document.getElementById("btn-open-tariffs")?.addEventListener("click", () => openTariffsModal(apt.id));
+    document.getElementById("btn-open-housing-services")?.addEventListener("click", () => openHousingServicesModal(apt.id));
 
     document.getElementById("btn-delete-property")?.addEventListener("click", () => {
       const rCount = state.aptDetail?.readings_count ?? 0;
@@ -5807,6 +6221,7 @@ function getAppGuideTopics() {
           <li><b>📅 Дни подачи показаний:</b> числа месяца (1–31), когда бот в ${notifAt} напомнит владельцам и нанимателям о необходимости зафиксировать показания.<div class="incomplete-banner"><b>¡ Важно !</b> Показания не передаются в управляющую компанию или в компанию-поставщик энергетических ресурсов! Передаваемое значение несёт исключительно информативную смысловую нагрузку! Обязанность по передаче показаний в управляющую компанию или в компанию-поставщик энергетических ресурсов лежит на Владельце или Нанимателе!</div></li>
           <li><b>🔔 Настройка уведомлений:</b> выбор часового пояса (с названием города) и удобного времени получения ежедневных напоминаний для семьи.</li>
           <li><b>💰 Тарифы и 📋 История тарифов:</b> при вводе тарифа указывается месяц и год начала его действия (прежний тариф автоматически сохраняется в истории); в «Истории тарифов» отображаются периоды действия, можно добавить тариф за прошлый период, а по кнопке <b>«✏️ Редактировать архивный тариф»</b> — изменить или удалить любую запись тарифа.</li>
+          <li><b>🏢 Капремонт, вывоз мусора, УК:</b> включение нужных услуг, выбор даты начала действия, суммы (округляются до целых рублей) и режима «Фиксированный тариф» (начисляется автоматически каждый месяц) или ручной подачи в разделе «💧 Подать» (с отображением ориентира суммы). Внутри доступна своя «📋 История тарифов».</li>
         </ul>
       </div>`,
   },

@@ -17,7 +17,9 @@ from database.models import (
     GAS_METERS,
     User,
     WATER_SUBMISSION_METERS,
+    ALL_HOUSING_SERVICES,
     get_apartment_enabled_meters,
+    get_apartment_housing_services,
 )
 
 
@@ -278,8 +280,9 @@ async def get_notification_recipients(apartment_id: int) -> list[int]:
 async def has_overdue_meters_for_apartment(
     apt: Apartment,
     today: datetime.date | None = None,
+    include_housing_services: bool = False,
 ) -> bool:
-    """Return True if at least one active meter group passed its submission day without readings this month."""
+    """Return True if at least one active meter group (or non-fixed housing service for owners) is overdue."""
     cur = today or config.local_today()
     enabled = set(get_apartment_enabled_meters(apt))
     last_day = calendar.monthrange(cur.year, cur.month)[1]
@@ -296,4 +299,18 @@ async def has_overdue_meters_for_apartment(
         if cur.day >= eff_day:
             if not await crud.has_readings_this_month(apt.id, active_meters, today=cur):
                 return True
+
+    if include_housing_services:
+        housing_cfg = get_apartment_housing_services(apt)
+        for svc in ALL_HOUSING_SERVICES:
+            scfg = housing_cfg[svc]
+            if not scfg["enabled"] or scfg["fixed"]:
+                continue
+            day = scfg["submission_day"]
+            if not day:
+                continue
+            eff_day = min(day, last_day)
+            if cur.day >= eff_day:
+                if not await crud.has_service_charge_this_month(apt.id, svc, today=cur):
+                    return True
     return False

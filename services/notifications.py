@@ -130,6 +130,36 @@ async def notify_new_readings(
     return sent
 
 
+async def notify_housing_charges(
+    bot: Bot,
+    apt_id: int,
+    saved_amounts: dict[str, int],
+    submitted_by: int,
+) -> int:
+    apt = await crud.get_apartment(apt_id)
+    if not apt:
+        return 0
+    recipients = [r for r in await get_notification_recipients(apt_id) if r != submitted_by]
+    if not recipients:
+        return 0
+
+    prop_label = format_property_short(apt)
+    lines = [f"🏢 <b>Капремонт, вывоз мусора, УК — {h(prop_label)}</b>\n"]
+    for svc, amt in saved_amounts.items():
+        lbl = HOUSING_SERVICE_LABELS.get(svc, svc)
+        lines.append(f"• {lbl}: <b>{amt:,} ₽</b>".replace(",", " "))
+    text = "\n".join(lines)
+
+    sent = 0
+    for uid in recipients:
+        try:
+            await bot.send_message(chat_id=uid, text=text, parse_mode="HTML")
+            sent += 1
+        except Exception as e:
+            logger.warning("Failed to notify housing charge to %s: %s", uid, e)
+    return sent
+
+
 async def notify_tenant_added(bot: Bot, apt, tenant_tg_id: int, tenant_name: str) -> bool:
     agr_no = h(apt.agreement_no or "б/н")
     date_start = fmt_date(apt.agreement_date_start)

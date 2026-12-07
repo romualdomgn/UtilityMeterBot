@@ -45,6 +45,8 @@ from webapp.schemas import (
     FamilyOwnerUpdateBody,
     HistoricalReadingsBody,
     HistoricalTariffsBody,
+    HousingChargeSubmitBody,
+    HousingServicesBody,
     TariffEntryUpdateBody,
     NotificationSettingsBody,
     MeterDeviceItemBody,
@@ -1288,6 +1290,16 @@ def test_ui_strings_and_removed_photo_storage_notice():
     assert ">✏️ Редактировать</button>" not in app_js
     assert ">🗑 Удалить</button>" not in app_js
     assert ".tariff-hist-actions" in style_css
+    # Housing services (Капремонт, вывоз мусора, УК), Dashboard & Statistics tweaks, Back buttons
+    assert 'id="btn-open-housing-services"' in app_js
+    assert "🏢 Капремонт, вывоз мусора, УК" in app_js
+    assert "function openHousingServicesModal(" in app_js
+    assert "Фиксированный тариф" in app_js
+    assert "🏢 Капремонт, вывоз мусора, Управляющая компания" in app_js
+    assert 'id="quick-water"' not in app_js
+    assert 'id="quick-elec"' not in app_js
+    assert 'id="quick-gas"' not in app_js
+    assert "💰 Итого (предв.)" not in app_js
     for sec in ("dashboard", "submit", "history", "photo", "apartments", "families", "admin"):
         assert f'mountAiHelpButton(root, "{sec}")' in app_js
     # Phone number inputs/masks removed everywhere from UI and schemas
@@ -2555,3 +2567,145 @@ async def test_tariff_history_sorts_active_tariffs_first_regardless_of_year(temp
         ("t2", 2024),
         ("t3", 2024),
     ]
+
+
+@pytest.mark.asyncio
+async def test_housing_services_fixed_nonfixed_rounding_history_statistics_and_tenant_isolation(temp_db, monkeypatch):
+    fam = await crud.create_family("Семья Капремонт")
+    apt = await crud.create_apartment("88", fam.id, enabled_meters=["cold_water"])
+    await crud.get_or_create_user(201, name="Владелец", role="landlord", family_id=fam.id)
+    u_t, _ = await crud.get_or_create_user(301, name="Наниматель", role="tenant", family_id=fam.id)
+    await crud.link_user_to_apartment(apt.id, u_t.id, role="tenant")
+
+    ll = WebAppUser(telegram_id=201, role="landlord", family_id=fam.id, name="Владелец")
+    tenant = WebAppUser(telegram_id=301, role="tenant", family_id=fam.id, name="Наниматель")
+    req = make_request()
+
+    monkeypatch.setattr(apt_router, "local_today", lambda: datetime.date(2026, 11, 20))
+    monkeypatch.setattr(read_router, "local_today", lambda: datetime.date(2026, 11, 20))
+    monkeypatch.setattr(calculations, "local_today", lambda: datetime.date(2026, 11, 20))
+    monkeypatch.setattr(config, "local_today", lambda: datetime.date(2026, 11, 20))
+
+    await operations.update_initial_readings_atomic(apt.id, {"cold_water": 100}, 201)
+    await crud.set_tariff(apt.id, "cold_water", Decimal("50"), datetime.date(2026, 1, 1), 201)
+    await read_router.api_submit_water(apt.id, WaterReadingBody(cold_water=110), req, user=ll)
+
+    # 1. Configure housing services: kapremont fixed (1200.6 -> rounds to 1201), garbage non-fixed with guide (349.4 -> 349), UK disabled
+    res_cfg = await apt_router.api_update_housing_services(
+        apt.id,
+        HousingServicesBody(
+            kapremont_enabled=True,
+            kapremont_fixed=True,
+            kapremont_rate="1200.6",
+            garbage_enabled=True,
+            garbage_fixed=False,
+            garbage_rate="349.4",
+            management_company_enabled=False,
+            management_company_fixed=True,
+            effective_year=2026,
+            effective_month=1,
+        ),
+        user=ll,
+    )
+    assert res_cfg["ok"] is True
+    assert res_cfg["updated_tariffs"] == 2
+
+    # Tenant cannot configure or submit housing services
+    with pytest.raises(HTTPException) as exc_t_cfg:
+        await apt_router.api_update_housing_services(
+            apt.id, HousingServicesBody(effective_year=2026, effective_month=1), user=tenant
+        )
+    assert exc_t_cfg.value.status_code == 403
+    with pytest.raises(HTTPException) as exc_t_sub:
+        await read_router.api_submit_housing_services(
+            apt.id, HousingChargeSubmitBody(garbage="400"), req, user=tenant
+        )
+    assert exc_t_sub.value.status_code == 403
+
+    # 2. Cannot manually submit fixed kapremont
+    with pytest.raises(HTTPException) as exc_fix:
+        await read_router.api_submit_housing_services(
+            apt.id, HousingChargeSubmitBody(kapremont="1500"), req, user=ll
+        )
+    assert exc_fix.value.status_code == 400
+
+    # 3. Submit non-fixed garbage with rounding (380.5 -> 381)
+    sub_g = await read_router.api_submit_housing_services(
+        apt.id, HousingChargeSubmitBody(garbage="380.5"), req, user=ll
+    )
+    assert sub_g["ok"] is True
+    assert sub_g["saved_amounts"]["garbage"] == 381
+
+    # Duplicate submission in same month asks confirmation
+    sub_dup = await read_router.api_submit_housing_services(
+        apt.id, HousingChargeSubmitBody(garbage="390"), req, user=ll
+    )
+    assert sub_dup["ok"] is False and sub_dup["needs_confirm"] is True
+
+    # 4. Landlord detail & statistics include housing services in grand_total: water(500) + kapremont(1201) + garbage(381) = 2082
+    ll_detail = await apt_router.api_apartment_detail(apt.id, user=ll)
+    assert ll_detail["housing_tariffs"]["kapremont"] == 1201
+    assert ll_detail["housing_tariffs"]["garbage"] == 349
+    assert ll_detail["billing"]["housing_services"]["kapremont"]["amount"] == 1201
+    assert ll_detail["billing"]["housing_services"]["garbage"]["amount"] == 381
+    assert ll_detail["billing"]["grand_total"] == 500 + 1201 + 381
+
+    # 5. Tenant detail & statistics DO NOT include housing services (grand_total = 500 only)
+    t_detail = await apt_router.api_apartment_detail(apt.id, user=tenant)
+    assert t_detail["billing"]["housing_services"] == {}
+    assert t_detail["billing"]["grand_total"] == 500
+    t_stats = await read_router.api_statistics(apt.id, user=tenant)
+    assert not any(r.get("is_service") for r in t_stats["available_resources"])
+    assert t_stats["monthly"]["2026-11"]["grand_total"] == 500
+
+    # Landlord statistics DO include housing services
+    ll_stats = await read_router.api_statistics(apt.id, user=ll)
+    assert any(r["id"] == "kapremont" and r.get("is_service") for r in ll_stats["available_resources"])
+    assert ll_stats["monthly"]["2026-11"]["grand_total"] == 2082
+
+    # 6. Tariff history separation by category (meters vs housing) + historical housing tariff
+    await apt_router.api_add_historical_tariffs(
+        apt.id, HistoricalTariffsBody(year=2025, month=1, tariffs={"kapremont": "1000"}), user=ll
+    )
+    m_hist = await apt_router.api_tariff_history(apt.id, category="meters", user=ll)
+    h_hist = await apt_router.api_tariff_history(apt.id, category="housing", user=ll)
+    assert all(i["tariff_type"] != "kapremont" for i in m_hist["items"])
+    assert any(i["tariff_type"] == "kapremont" and i["effective_year"] == 2026 and i["is_active"] for i in h_hist["items"])
+    assert any(i["tariff_type"] == "kapremont" and i["effective_year"] == 2025 and not i["is_active"] for i in h_hist["items"])
+
+
+@pytest.mark.asyncio
+async def test_consolidated_same_day_reminders_for_meters_and_housing_services(temp_db):
+    fam = await crud.create_family("Семья Уведомления")
+    apt = await crud.create_apartment("99", fam.id, enabled_meters=["cold_water"])
+    await crud.get_or_create_user(201, name="Владелец", role="landlord", family_id=fam.id)
+    u_t, _ = await crud.get_or_create_user(301, name="Наниматель", role="tenant", family_id=fam.id)
+    await crud.link_user_to_apartment(apt.id, u_t.id, role="tenant")
+
+    await crud.update_apartment(
+        apt.id,
+        water_submission_day=20,
+        kapremont_enabled=True,
+        kapremont_fixed=True,
+        kapremont_submission_day=20,
+        garbage_enabled=True,
+        garbage_fixed=False,
+        garbage_submission_day=20,
+    )
+
+    bot = DummyBot()
+    await scheduler.check_meter_reminders(bot, today=datetime.date(2026, 11, 20))
+
+    # Owner gets EXACTLY ONE combined message listing water + fixed kapremont + non-fixed garbage
+    owner_msgs = [m for m in bot.sent if m["chat_id"] == 201]
+    assert len(owner_msgs) == 1
+    assert "водомеров" in owner_msgs[0]["text"]
+    assert "Капремонт" in owner_msgs[0]["text"]
+    assert "Вывоз мусора" in owner_msgs[0]["text"]
+
+    # Tenant gets EXACTLY ONE message ONLY about water (NO kapremont / garbage!)
+    tenant_msgs = [m for m in bot.sent if m["chat_id"] == 301]
+    assert len(tenant_msgs) == 1
+    assert "водомеров" in tenant_msgs[0]["text"]
+    assert "Капремонт" not in tenant_msgs[0]["text"]
+    assert "Вывоз мусора" not in tenant_msgs[0]["text"]

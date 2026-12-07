@@ -56,6 +56,9 @@ class ApartmentSettingsBody(BaseModel):
     water_submission_day: int | None = None
     electricity_submission_day: int | None = None
     gas_submission_day: int | None = None
+    kapremont_submission_day: int | None = None
+    garbage_submission_day: int | None = None
+    management_company_submission_day: int | None = None
     tariffs: dict[str, str | float | int | None] = {}
     tariff_effective_year: int | None = Field(default=None, ge=1900, le=2100)
     tariff_effective_month: int | None = Field(default=None, ge=1, le=12)
@@ -71,6 +74,27 @@ class TariffEntryUpdateBody(BaseModel):
     year: int = Field(ge=1900, le=2100)
     month: int = Field(ge=1, le=12)
     rate: str | float | int
+
+
+class HousingServicesBody(BaseModel):
+    kapremont_enabled: bool = False
+    kapremont_fixed: bool = True
+    kapremont_rate: str | float | int | None = None
+    garbage_enabled: bool = False
+    garbage_fixed: bool = True
+    garbage_rate: str | float | int | None = None
+    management_company_enabled: bool = False
+    management_company_fixed: bool = True
+    management_company_rate: str | float | int | None = None
+    effective_year: int = Field(ge=1900, le=2100)
+    effective_month: int = Field(ge=1, le=12)
+
+
+class HousingChargeSubmitBody(BaseModel):
+    kapremont: str | float | int | None = None
+    garbage: str | float | int | None = None
+    management_company: str | float | int | None = None
+    force: bool = False
 
 
 class HistoricalReadingsBody(BaseModel):
@@ -276,6 +300,15 @@ def serialize_apartment(
         "water_submission_day": apt.water_submission_day,
         "electricity_submission_day": apt.electricity_submission_day,
         "gas_submission_day": getattr(apt, "gas_submission_day", None),
+        "kapremont_enabled": bool(getattr(apt, "kapremont_enabled", False)),
+        "kapremont_fixed": bool(getattr(apt, "kapremont_fixed", True)),
+        "kapremont_submission_day": getattr(apt, "kapremont_submission_day", None),
+        "garbage_enabled": bool(getattr(apt, "garbage_enabled", False)),
+        "garbage_fixed": bool(getattr(apt, "garbage_fixed", True)),
+        "garbage_submission_day": getattr(apt, "garbage_submission_day", None),
+        "management_company_enabled": bool(getattr(apt, "management_company_enabled", False)),
+        "management_company_fixed": bool(getattr(apt, "management_company_fixed", True)),
+        "management_company_submission_day": getattr(apt, "management_company_submission_day", None),
         "sort_order": getattr(apt, "sort_order", 0),
     }
 

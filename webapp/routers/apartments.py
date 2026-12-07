@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
@@ -13,6 +13,8 @@ from database import crud, operations
 from database.models import (
     ALL_METERS,
     ELECTRICITY_METERS,
+    ALL_EXTENDED_TARIFF_TYPES,
+    ALL_HOUSING_SERVICES,
     ALL_TARIFF_TYPES,
     IRRIGATION_METERS,
     IRRIGATION_MODE_AFTER_COLD,
@@ -44,6 +46,7 @@ from webapp.schemas import (
     ApartmentReorderBody,
     ApartmentSettingsBody,
     HistoricalTariffsBody,
+    HousingServicesBody,
     TariffEntryUpdateBody,
     InitialReadingsBody,
     MeterDevicesUpdateBody,
@@ -121,7 +124,7 @@ async def api_me(request: Request = None, user: WebAppUser = Depends(get_current
     tenant_apt_ids = await crud.get_apartment_ids_with_tenants() if user.role != "tenant" else set()
     serialized = []
     for a in apts:
-        overdue = await has_overdue_meters_for_apartment(a)
+        overdue = await has_overdue_meters_for_apartment(a, include_housing_services=(user.role != "tenant"))
         serialized.append(
             serialize_apartment(
                 a,
@@ -223,8 +226,8 @@ async def api_apartment_detail(apt_id: int, user: WebAppUser = Depends(get_curre
         for mt in ALL_METERS
     }
     month_base_info = await get_month_base_info(apt_id)
-    billing = await calculate_billing(apt_id)
-    overdue = await has_overdue_meters_for_apartment(apt)
+    billing = await calculate_billing(apt_id, include_housing_services=(not is_tenant))
+    overdue = await has_overdue_meters_for_apartment(apt, include_housing_services=(not is_tenant))
 
     if is_tenant:
         return {
@@ -246,6 +249,20 @@ async def api_apartment_detail(apt_id: int, user: WebAppUser = Depends(get_curre
         mt: (tariffs_raw[mt].effective_from.isoformat() if tariffs_raw.get(mt) else None)
         for mt in ALL_TARIFF_TYPES
     }
+    housing_tariffs_raw = await crud.get_all_tariffs(
+        apt_id, as_of_date=local_today(), tariff_types=ALL_HOUSING_SERVICES
+    )
+    housing_tariffs = {
+        svc: int(Decimal(housing_tariffs_raw[svc].rate).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+        if housing_tariffs_raw.get(svc) is not None
+        else None
+        for svc in ALL_HOUSING_SERVICES
+    }
+    housing_tariff_effective_from = {
+        svc: (housing_tariffs_raw[svc].effective_from.isoformat() if housing_tariffs_raw.get(svc) else None)
+        for svc in ALL_HOUSING_SERVICES
+    }
+    housing_prev_charges = await crud.get_latest_service_charges(apt_id)
     tenants = [
         {"telegram_id": t.telegram_id, "name": resolve_user_display_name(t, user.role, user.telegram_id)}
         for t in await crud.get_apartment_tenants(apt_id)
@@ -265,6 +282,9 @@ async def api_apartment_detail(apt_id: int, user: WebAppUser = Depends(get_curre
         "apartment": serialize_apartment(apt, has_linked_tenants=bool(tenants), has_overdue_meters=overdue),
         "tariffs": tariffs,
         "tariff_effective_from": tariff_effective_from,
+        "housing_tariffs": housing_tariffs,
+        "housing_tariff_effective_from": housing_tariff_effective_from,
+        "housing_prev_charges": housing_prev_charges,
         "initial_readings": initial,
         "prev_readings": prev_vals,
         "month_base_info": month_base_info,
@@ -371,7 +391,14 @@ async def api_update_settings(
     if not await user_can_access_apartment(user.telegram_id, apt_id):
         raise HTTPException(403, "Нет доступа")
 
-    for val in (body.water_submission_day, body.electricity_submission_day, body.gas_submission_day):
+    for val in (
+        body.water_submission_day,
+        body.electricity_submission_day,
+        body.gas_submission_day,
+        body.kapremont_submission_day,
+        body.garbage_submission_day,
+        body.management_company_submission_day,
+    ):
         if val is not None and not (1 <= val <= 31):
             raise HTTPException(400, "День подачи должен быть от 1 до 31")
 
@@ -397,7 +424,7 @@ async def api_update_settings(
         if mt not in ALL_TARIFF_TYPES or raw_rate in (None, ""):
             continue
         try:
-            rate = Decimal(str(raw_rate).strip().replace(",", "."))
+            rate = Decimal(str(raw_rate).strip().replace(" ", "").replace("\u00a0", "").replace(",", "."))
             too_small = rate < Decimal("0") if mt == SEWERAGE_TARIFF else rate <= Decimal("0")
             if not rate.is_finite() or too_small or rate > MAX_TARIFF_RATE:
                 raise ValueError
@@ -412,6 +439,9 @@ async def api_update_settings(
             water_submission_day=body.water_submission_day,
             electricity_submission_day=body.electricity_submission_day,
             gas_submission_day=body.gas_submission_day,
+            kapremont_submission_day=body.kapremont_submission_day,
+            garbage_submission_day=body.garbage_submission_day,
+            management_company_submission_day=body.management_company_submission_day,
             tariffs=parsed_tariffs,
             changed_by=user.telegram_id,
             effective_from=effective_from,
@@ -434,17 +464,91 @@ async def api_update_settings(
 _TARIFF_DISPLAY_ORDER: dict[str, int] = {
     mt: idx
     for idx, mt in enumerate(
-        ("cold_water", "hot_water", "sewerage", "irrigation", "t", "t1", "t2", "t3", "gas")
+        (
+            "cold_water",
+            "hot_water",
+            "sewerage",
+            "irrigation",
+            "t",
+            "t1",
+            "t2",
+            "t3",
+            "gas",
+            "kapremont",
+            "garbage",
+            "management_company",
+        )
     )
 }
 
 
-@router.get("/api/apartments/{apt_id}/tariffs/history")
-async def api_tariff_history(apt_id: int, user: WebAppUser = Depends(get_current_user)):
+@router.put("/api/apartments/{apt_id}/housing-services")
+async def api_update_housing_services(
+    apt_id: int,
+    body: HousingServicesBody,
+    user: WebAppUser = Depends(get_current_user),
+):
     require_role(user, ("admin", "landlord"))
     if not await user_can_access_apartment(user.telegram_id, apt_id):
         raise HTTPException(403, "Нет доступа")
-    rows = await crud.get_tariff_history(apt_id, limit=500)
+
+    services_config = {
+        "kapremont": {"enabled": body.kapremont_enabled, "fixed": body.kapremont_fixed},
+        "garbage": {"enabled": body.garbage_enabled, "fixed": body.garbage_fixed},
+        "management_company": {"enabled": body.management_company_enabled, "fixed": body.management_company_fixed},
+    }
+    raw_rates = {
+        "kapremont": body.kapremont_rate,
+        "garbage": body.garbage_rate,
+        "management_company": body.management_company_rate,
+    }
+    parsed_rates: dict[str, Decimal] = {}
+    for svc, raw_val in raw_rates.items():
+        if raw_val in (None, ""):
+            continue
+        try:
+            rate = Decimal(str(raw_val).strip().replace(" ", "").replace("\u00a0", "").replace(",", "."))
+            if not rate.is_finite() or rate < Decimal("0") or rate > MAX_TARIFF_RATE:
+                raise ValueError
+        except (InvalidOperation, ValueError):
+            raise HTTPException(400, f"Некорректная сумма для {TARIFF_LABELS.get(svc, svc)}")
+        parsed_rates[svc] = rate.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+
+    eff_date = datetime.date(body.effective_year, body.effective_month, 1)
+    try:
+        updated = await operations.update_housing_services_atomic(
+            apartment_id=apt_id,
+            services_config=services_config,
+            rates=parsed_rates,
+            effective_from=eff_date,
+            changed_by=user.telegram_id,
+        )
+    except PermissionError as e:
+        raise HTTPException(403, str(e))
+    except LookupError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+    return {"ok": True, "updated_tariffs": updated, "effective_from": eff_date.isoformat()}
+
+
+@router.get("/api/apartments/{apt_id}/tariffs/history")
+async def api_tariff_history(
+    apt_id: int,
+    category: str = "meters",
+    user: WebAppUser = Depends(get_current_user),
+):
+    require_role(user, ("admin", "landlord"))
+    if not await user_can_access_apartment(user.telegram_id, apt_id):
+        raise HTTPException(403, "Нет доступа")
+    if category == "housing":
+        t_types = ALL_HOUSING_SERVICES
+    elif category == "all":
+        t_types = ALL_EXTENDED_TARIFF_TYPES
+    else:
+        t_types = ALL_TARIFF_TYPES
+    rows = await crud.get_tariff_history(apt_id, limit=500, tariff_types=t_types)
     today = local_today()
 
     # Compute effective_to, active status (as of today), and future status per tariff_type
@@ -522,13 +626,16 @@ async def api_add_historical_tariffs(
 
     parsed_tariffs: dict[str, Decimal] = {}
     for mt, raw_rate in body.tariffs.items():
-        if mt not in ALL_TARIFF_TYPES or raw_rate in (None, ""):
+        if mt not in ALL_EXTENDED_TARIFF_TYPES or raw_rate in (None, ""):
             continue
         try:
-            rate = Decimal(str(raw_rate).strip().replace(",", "."))
-            too_small = rate < Decimal("0") if mt == SEWERAGE_TARIFF else rate <= Decimal("0")
+            rate = Decimal(str(raw_rate).strip().replace(" ", "").replace("\u00a0", "").replace(",", "."))
+            allow_zero = mt == SEWERAGE_TARIFF or mt in ALL_HOUSING_SERVICES
+            too_small = rate < Decimal("0") if allow_zero else rate <= Decimal("0")
             if not rate.is_finite() or too_small or rate > MAX_TARIFF_RATE:
                 raise ValueError
+            if mt in ALL_HOUSING_SERVICES:
+                rate = rate.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
         except (InvalidOperation, ValueError):
             raise HTTPException(400, f"Некорректный тариф для {mt}")
         parsed_tariffs[mt] = rate

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import tempfile
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
@@ -12,7 +13,9 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Reques
 from config import MAX_PHOTO_BYTES, local_today
 from database import crud, operations
 from database.models import (
+    ALL_HOUSING_SERVICES,
     ALL_METERS,
+    HOUSING_SERVICE_PLAIN_LABELS,
     METER_LABELS,
     METER_PLAIN_LABELS,
     METER_UNITS,
@@ -22,6 +25,7 @@ from services.calculations import calculate_apartment_statistics, calculate_bill
 from services.notifications import (
     dispatch_notification,
     forward_meter_photo_detailed,
+    notify_housing_charges,
     notify_new_readings,
 )
 from webapp.auth import WebAppUser, get_current_user
@@ -29,6 +33,7 @@ from webapp.schemas import (
     ElectricityReadingBody,
     GasReadingBody,
     HistoricalReadingsBody,
+    HousingChargeSubmitBody,
     ReadingCorrectionBody,
     WaterReadingBody,
     require_role,
@@ -223,16 +228,17 @@ async def api_history(
         raise HTTPException(400, "Необходимо указать одновременно год и месяц")
 
     months = await crud.get_reading_months(apt_id)
+    inc_housing = user.role != "tenant"
     if year is not None and month is not None:
         if not (MIN_HISTORY_YEAR <= year <= MAX_HISTORY_YEAR):
             raise HTTPException(400, f"Некорректный год (допустимо {MIN_HISTORY_YEAR}–{MAX_HISTORY_YEAR})")
         if not (1 <= month <= 12):
             raise HTTPException(400, "Некорректный месяц (допустимо 1–12)")
         rows = await crud.get_readings_by_month(apt_id, year, month)
-        billing = (await calculate_billing(apt_id, year=year, month=month)).to_dict()
+        billing = (await calculate_billing(apt_id, year=year, month=month, include_housing_services=inc_housing)).to_dict()
     else:
         rows = await crud.get_all_readings(apt_id, limit=60)
-        billing = (await calculate_billing(apt_id)).to_dict()
+        billing = (await calculate_billing(apt_id, include_housing_services=inc_housing)).to_dict()
 
     is_tenant = user.role == "tenant"
     serialized_readings = []
@@ -265,7 +271,7 @@ async def api_statistics(
     if not await user_can_access_apartment(user.telegram_id, apt_id):
         raise HTTPException(403, "Нет доступа к объекту недвижимости")
     try:
-        return await calculate_apartment_statistics(apt_id)
+        return await calculate_apartment_statistics(apt_id, include_housing_services=(user.role != "tenant"))
     except LookupError as e:
         raise HTTPException(404, str(e))
 
@@ -460,3 +466,71 @@ async def api_upload_photo(
                 tmp_path.unlink(missing_ok=True)
             except OSError:
                 pass
+
+
+@router.post("/api/apartments/{apt_id}/readings/housing")
+async def api_submit_housing_services(
+    apt_id: int,
+    body: HousingChargeSubmitBody,
+    request: Request,
+    user: WebAppUser = Depends(get_current_user),
+):
+    require_role(user, ("admin", "landlord"))
+    if not await user_can_access_apartment(user.telegram_id, apt_id):
+        raise HTTPException(403, "Нет доступа к объекту недвижимости")
+
+    parsed_amounts: dict[str, int] = {}
+    for svc in ALL_HOUSING_SERVICES:
+        raw_val = getattr(body, svc, None)
+        if raw_val in (None, ""):
+            continue
+        try:
+            dec_val = Decimal(str(raw_val).strip().replace(" ", "").replace("\u00a0", "").replace(",", "."))
+            if not dec_val.is_finite() or dec_val < Decimal("0") or dec_val > Decimal("100000000"):
+                raise ValueError
+            parsed_amounts[svc] = int(dec_val.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+        except (InvalidOperation, ValueError):
+            raise HTTPException(400, f"Некорректная сумма для «{HOUSING_SERVICE_PLAIN_LABELS[svc]}»")
+
+    if not parsed_amounts:
+        raise HTTPException(400, "Введите сумму хотя бы по одной услуге")
+
+    today = local_today()
+    try:
+        outcome = await operations.submit_housing_services_atomic(
+            apartment_id=apt_id,
+            amounts=parsed_amounts,
+            submitted_by=user.telegram_id,
+            today=today,
+            force=body.force,
+        )
+    except PermissionError as e:
+        raise HTTPException(403, str(e))
+    except LookupError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+    if outcome.status == "needs_confirm":
+        labels = ", ".join(HOUSING_SERVICE_PLAIN_LABELS[s] for s in outcome.existing_services)
+        return {
+            "ok": False,
+            "needs_confirm": True,
+            "existing_services": outcome.existing_services,
+            "warning": f"В этом месяце уже внесены суммы ({labels}). Заменить их новыми значениями?",
+        }
+
+    billing = (await calculate_billing(apt_id, include_housing_services=True)).to_dict()
+    if getattr(request, "app", None) is not None and getattr(request.app.state, "bot", None) is not None:
+        await dispatch_notification(
+            request,
+            notify_housing_charges(
+                request.app.state.bot,
+                apt_id,
+                outcome.saved_amounts,
+                user.telegram_id,
+            ),
+            name="notify_housing_charges",
+        )
+
+    return {"ok": True, "saved_amounts": outcome.saved_amounts, "billing": billing}

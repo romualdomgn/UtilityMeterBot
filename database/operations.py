@@ -7,7 +7,7 @@ import datetime
 import hashlib
 import json
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Iterable
 
 from sqlalchemy import and_, asc, delete, desc, func, or_, select, update
@@ -16,7 +16,9 @@ from sqlalchemy.exc import IntegrityError
 import config
 from database.crud import ALLOWED_APARTMENT_FIELDS, UnitOfWork, bump_business_revision_in_session
 from database.models import (
+    ALL_HOUSING_SERVICES,
     ALL_METERS,
+    HOUSING_SERVICE_PLAIN_LABELS,
     ELECTRICITY_METERS,
     IRRIGATION_METERS,
     IRRIGATION_MODE_AFTER_COLD,
@@ -36,10 +38,12 @@ from database.models import (
     MeterReading,
     MeterReplacement,
     MeterSubmission,
+    ServiceCharge,
     Tariff,
     User,
     format_property_short,
     get_apartment_enabled_meters,
+    get_apartment_housing_services,
     get_apartment_irrigation_mode,
     serialize_enabled_meters,
     serialize_notify_intervals,
@@ -781,6 +785,9 @@ async def update_apartment_settings_atomic(
     changed_by: int,
     effective_from: datetime.date,
     gas_submission_day: int | None = None,
+    kapremont_submission_day: int | None = None,
+    garbage_submission_day: int | None = None,
+    management_company_submission_day: int | None = None,
     number: str | None = None,
     property_type: str | None = None,
     enabled_meters: Iterable[str] | None = None,
@@ -832,6 +839,12 @@ async def update_apartment_settings_atomic(
             apt.electricity_submission_day = electricity_submission_day
         if not use_partial or "gas_submission_day" in fields_set:
             apt.gas_submission_day = gas_submission_day
+        if not use_partial or "kapremont_submission_day" in fields_set:
+            apt.kapremont_submission_day = kapremont_submission_day
+        if not use_partial or "garbage_submission_day" in fields_set:
+            apt.garbage_submission_day = garbage_submission_day
+        if not use_partial or "management_company_submission_day" in fields_set:
+            apt.management_company_submission_day = management_company_submission_day
 
         inserted_tariffs = 0
         month_start = datetime.date(effective_from.year, effective_from.month, 1)
@@ -843,6 +856,8 @@ async def update_apartment_settings_atomic(
         for mt, rate in tariffs.items():
             if mt in IRRIGATION_METERS and eff_irr_mode == IRRIGATION_MODE_AFTER_COLD:
                 continue
+            if mt in ALL_HOUSING_SERVICES:
+                rate = rate.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
             if tariff_effective_explicit:
                 res_same_month = await s.execute(
                     select(Tariff)
@@ -1032,13 +1047,16 @@ async def update_tariff_entry_atomic(
         if rec is None:
             raise LookupError("Запись тарифа не найдена")
 
-        too_small = rate < Decimal("0") if rec.tariff_type == SEWERAGE_TARIFF else rate <= Decimal("0")
+        allow_zero = rec.tariff_type == SEWERAGE_TARIFF or rec.tariff_type in ALL_HOUSING_SERVICES
+        too_small = rate < Decimal("0") if allow_zero else rate <= Decimal("0")
         if not rate.is_finite() or too_small:
             raise ValueError(
-                "Тариф водоотведения не может быть отрицательным"
-                if rec.tariff_type == SEWERAGE_TARIFF
+                "Тариф не может быть отрицательным"
+                if allow_zero
                 else "Тариф должен быть больше 0"
             )
+        if rec.tariff_type in ALL_HOUSING_SERVICES:
+            rate = rate.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
 
         res_conflict = await s.execute(
             select(Tariff.id).where(
@@ -1113,6 +1131,209 @@ async def delete_tariff_entry_atomic(
         ))
         await bump_business_revision_in_session(s)
         return tariff_type
+
+
+@dataclass
+class HousingChargeOutcome:
+    status: str  # "saved" | "needs_confirm"
+    existing_services: list[str] = field(default_factory=list)
+    saved_amounts: dict[str, int] = field(default_factory=dict)
+
+
+def _round_ruble_int(val: Decimal) -> int:
+    return int(val.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+async def update_housing_services_atomic(
+    apartment_id: int,
+    services_config: dict[str, dict],
+    rates: dict[str, Decimal],
+    effective_from: datetime.date,
+    changed_by: int,
+) -> int:
+    """Update kapremont / garbage / management_company toggles and upsert rounded ruble tariffs."""
+    month_start = datetime.date(effective_from.year, effective_from.month, 1)
+    next_month = (
+        datetime.date(effective_from.year + 1, 1, 1)
+        if effective_from.month == 12
+        else datetime.date(effective_from.year, effective_from.month + 1, 1)
+    )
+
+    async with UnitOfWork(write=True) as s:
+        apt, _ = await assert_can_access_apartment_in_session(
+            s, changed_by, apartment_id, allow_tenant=False
+        )
+
+        for svc in ALL_HOUSING_SERVICES:
+            cfg = services_config.get(svc)
+            if not cfg:
+                continue
+            setattr(apt, f"{svc}_enabled", bool(cfg["enabled"]))
+            setattr(apt, f"{svc}_fixed", bool(cfg["fixed"]))
+
+        updated_tariffs = 0
+        details_parts: list[str] = []
+        for svc in ALL_HOUSING_SERVICES:
+            if svc not in rates:
+                continue
+            rounded_rate = Decimal(_round_ruble_int(rates[svc]))
+            res_same = await s.execute(
+                select(Tariff)
+                .where(
+                    Tariff.apartment_id == apartment_id,
+                    Tariff.tariff_type == svc,
+                    Tariff.effective_from >= month_start,
+                    Tariff.effective_from < next_month,
+                )
+                .order_by(desc(Tariff.effective_from), desc(Tariff.id))
+            )
+            same_rows = list(res_same.scalars().all())
+            if same_rows:
+                keeper = same_rows[0]
+                if Decimal(keeper.rate) != rounded_rate or keeper.effective_from != month_start or len(same_rows) > 1:
+                    keeper.rate = rounded_rate
+                    keeper.effective_from = month_start
+                    keeper.changed_by = changed_by
+                    for dup in same_rows[1:]:
+                        await s.delete(dup)
+                    updated_tariffs += 1
+                    details_parts.append(f"{HOUSING_SERVICE_PLAIN_LABELS[svc]}={int(rounded_rate)} ₽")
+            else:
+                res_latest = await s.execute(
+                    select(Tariff)
+                    .where(
+                        Tariff.apartment_id == apartment_id,
+                        Tariff.tariff_type == svc,
+                    )
+                    .order_by(desc(Tariff.effective_from), desc(Tariff.id))
+                    .limit(1)
+                )
+                latest = res_latest.scalar_one_or_none()
+                if (
+                    latest is not None
+                    and Decimal(latest.rate) == rounded_rate
+                    and latest.effective_from.year == month_start.year
+                    and latest.effective_from.month == month_start.month
+                ):
+                    continue
+                s.add(Tariff(
+                    apartment_id=apartment_id,
+                    tariff_type=svc,
+                    rate=rounded_rate,
+                    effective_from=month_start,
+                    changed_by=changed_by,
+                ))
+                updated_tariffs += 1
+                details_parts.append(f"{HOUSING_SERVICE_PLAIN_LABELS[svc]}={int(rounded_rate)} ₽")
+
+        enabled_names = [
+            HOUSING_SERVICE_PLAIN_LABELS[svc]
+            for svc in ALL_HOUSING_SERVICES
+            if getattr(apt, f"{svc}_enabled", False)
+        ]
+        summary_extra = f", ставки с {month_start.strftime('%m.%Y')}: {', '.join(details_parts)}" if details_parts else ""
+        s.add(AuditLog(
+            user_telegram_id=changed_by,
+            family_id=apt.family_id,
+            action="update_housing_services",
+            details=(
+                f"{format_property_short(apt)} (id={apartment_id}), "
+                f"активны: {', '.join(enabled_names) if enabled_names else 'нет'}{summary_extra}"
+            ),
+        ))
+        await bump_business_revision_in_session(s)
+        return updated_tariffs
+
+
+async def submit_housing_services_atomic(
+    apartment_id: int,
+    amounts: dict[str, int],
+    submitted_by: int,
+    today: datetime.date,
+    force: bool = False,
+) -> HousingChargeOutcome:
+    """Save monthly rounded ruble amounts for enabled non-fixed housing services."""
+    if not amounts:
+        raise ValueError("Введите сумму хотя бы по одной услуге")
+
+    first_day = datetime.date(today.year, today.month, 1)
+    next_month = (
+        datetime.date(today.year + 1, 1, 1)
+        if today.month == 12
+        else datetime.date(today.year, today.month + 1, 1)
+    )
+
+    async with UnitOfWork(write=True) as s:
+        apt, _ = await assert_can_access_apartment_in_session(
+            s, submitted_by, apartment_id, allow_tenant=False
+        )
+        cfg = get_apartment_housing_services(apt)
+        existing_by_svc: dict[str, list[ServiceCharge]] = {}
+        existing_services: list[str] = []
+
+        for svc, amt in amounts.items():
+            if svc not in ALL_HOUSING_SERVICES:
+                raise ValueError(f"Неизвестная услуга: {svc}")
+            svc_cfg = cfg[svc]
+            lbl = HOUSING_SERVICE_PLAIN_LABELS[svc]
+            if not svc_cfg["enabled"]:
+                raise ValueError(f"Услуга «{lbl}» не подключена для этого объекта")
+            if svc_cfg["fixed"]:
+                raise ValueError(f"Для услуги «{lbl}» установлен фиксированный тариф — ручная подача не требуется")
+            if amt < 0:
+                raise ValueError(f"Сумма для «{lbl}» не может быть отрицательной")
+
+            res_cur = await s.execute(
+                select(ServiceCharge)
+                .where(
+                    ServiceCharge.apartment_id == apartment_id,
+                    ServiceCharge.service_type == svc,
+                    ServiceCharge.charge_date >= first_day,
+                    ServiceCharge.charge_date < next_month,
+                )
+                .order_by(desc(ServiceCharge.charge_date), desc(ServiceCharge.id))
+            )
+            cur_rows = list(res_cur.scalars().all())
+            existing_by_svc[svc] = cur_rows
+            if cur_rows:
+                existing_services.append(svc)
+
+        if existing_services and not force:
+            return HousingChargeOutcome(
+                status="needs_confirm",
+                existing_services=existing_services,
+            )
+
+        saved_amounts: dict[str, int] = {}
+        details_parts: list[str] = []
+        for svc, amt in amounts.items():
+            cur_rows = existing_by_svc.get(svc) or []
+            if cur_rows:
+                keeper = cur_rows[0]
+                keeper.amount = amt
+                keeper.submitted_by = submitted_by
+                keeper.charge_date = today
+                for dup in cur_rows[1:]:
+                    await s.delete(dup)
+            else:
+                s.add(ServiceCharge(
+                    apartment_id=apartment_id,
+                    service_type=svc,
+                    amount=amt,
+                    submitted_by=submitted_by,
+                    charge_date=today,
+                ))
+            saved_amounts[svc] = amt
+            details_parts.append(f"{HOUSING_SERVICE_PLAIN_LABELS[svc]}={amt} ₽")
+
+        s.add(AuditLog(
+            user_telegram_id=submitted_by,
+            family_id=apt.family_id,
+            action="submit_housing_services",
+            details=f"{format_property_short(apt)} (id={apartment_id}): {', '.join(details_parts)}",
+        ))
+        await bump_business_revision_in_session(s)
+        return HousingChargeOutcome(status="saved", saved_amounts=saved_amounts)
 
 
 async def submit_historical_readings_atomic(

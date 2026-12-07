@@ -20,7 +20,10 @@ from database.models import (
     Apartment,
     ELECTRICITY_METERS,
     Family,
+    ALL_HOUSING_SERVICES,
     GAS_METERS,
+    HOUSING_SERVICE_LABELS,
+    HOUSING_SERVICE_PLAIN_LABELS,
     METER_PLAIN_LABELS,
     RENT_REMINDER_AFTER_DAYS,
     RENT_REMINDER_DAY_BEFORE,
@@ -29,6 +32,7 @@ from database.models import (
     format_property_genitive,
     format_property_short,
     get_apartment_enabled_meters,
+    get_apartment_housing_services,
     parse_notify_intervals,
 )
 from services.access import (
@@ -111,49 +115,42 @@ def _created_after_date(obj, target_date: datetime.date) -> bool:
     return False
 
 
-async def _get_apartment_reminder_recipients(apt: Apartment) -> list[int]:
-    recipients = await get_notification_recipients(apt.id)
+async def _get_apartment_reminder_recipients_split(apt: Apartment) -> tuple[list[int], list[int]]:
+    """Return (owner_ids, tenant_only_ids) for role-aware reminder delivery."""
+    owner_ids = await get_notification_recipients(apt.id)
+    tenant_ids: list[int] = []
     if is_lease_active_for_apartment(apt):
         for tenant in await crud.get_apartment_tenants(apt.id):
             if not is_active_tenant_recipient(tenant, apt.family_id):
                 continue
-            if tenant.telegram_id not in recipients:
-                recipients.append(tenant.telegram_id)
-    return recipients
+            if tenant.telegram_id not in owner_ids and tenant.telegram_id not in tenant_ids:
+                tenant_ids.append(tenant.telegram_id)
+    return owner_ids, tenant_ids
 
 
-async def _maybe_send_group_reminder(
-    bot: Bot,
-    apt: Apartment,
-    cur: datetime.date,
-    configured_day: int | None,
-    active_group_meters: list[str],
-    on_day_text: str,
-    overdue_text: str,
-    button_label: str,
-    tab: str,
-) -> None:
-    if not configured_day or not active_group_meters:
-        return
-    if await crud.has_readings_this_month(apt.id, active_group_meters, today=cur):
-        return
+async def _get_apartment_reminder_recipients(apt: Apartment) -> list[int]:
+    owners, tenants = await _get_apartment_reminder_recipients_split(apt)
+    return owners + tenants
 
-    eff_day = effective_submission_day(configured_day, cur.year, cur.month)
-    text = None
-    if cur.day == eff_day:
-        text = on_day_text
-    elif cur.day > eff_day and (cur.day - eff_day) % 3 == 0:
-        text = overdue_text
 
-    if not text:
-        return
+def _build_consolidated_reminder(items: list[dict], prop_label: str, apt_id: int) -> tuple[str, object]:
+    """Build either the classic single-item message or a consolidated multi-item reminder."""
+    if len(items) == 1:
+        it = items[0]
+        kb = webapp_open_kb(it["button_label"], tab=it["tab"], apt_id=apt_id)
+        return it["single_text"], kb
 
-    kb = webapp_open_kb(button_label, tab=tab, apt_id=apt.id)
-    for uid in await _get_apartment_reminder_recipients(apt):
-        try:
-            await bot.send_message(chat_id=uid, text=text, reply_markup=kb, parse_mode="HTML")
-        except Exception as e:
-            logger.warning("%s reminder failed for %s: %s", tab, uid, e)
+    any_overdue = any(it["is_overdue"] for it in items)
+    header = (
+        f"⚠️ Внимание! Напоминание на сегодня ({prop_label}):"
+        if any_overdue
+        else f"📋 Напоминание на сегодня ({prop_label}) — пора внести данные:"
+    )
+    bullets = [f"• {it['bullet']}" for it in items]
+    text = header + "\n" + "\n".join(bullets)
+    first_tab = items[0]["tab"]
+    kb = webapp_open_kb("💧 Открыть раздел подачи", tab=first_tab, apt_id=apt_id)
+    return text, kb
 
 
 async def check_meter_reminders(
@@ -161,6 +158,7 @@ async def check_meter_reminders(
     today: datetime.date | None = None,
     family_id: int | None = None,
 ) -> None:
+    """Send daily meter and housing-service reminders; combine same-day items into one message per recipient."""
     cur = today or local_today()
     async with crud.UnitOfWork() as s:
         stmt = select(Apartment)
@@ -173,42 +171,120 @@ async def check_meter_reminders(
         try:
             enabled = set(get_apartment_enabled_meters(apt))
             prop_label = h(format_property_short(apt))
+            meter_items: list[dict] = []
+            owner_extra_items: list[dict] = []
 
-            await _maybe_send_group_reminder(
-                bot=bot,
-                apt=apt,
-                cur=cur,
-                configured_day=apt.water_submission_day,
-                active_group_meters=[m for m in WATER_SUBMISSION_METERS if m in enabled],
-                on_day_text=f"💧 Пора подавать показания водомеров ({prop_label}).",
-                overdue_text=f"⚠️ Внимание! Показания водомеров не были поданы в срок ({prop_label}).",
-                button_label="💧 Внести показания воды",
-                tab="water",
+            meter_defs = (
+                (
+                    apt.water_submission_day,
+                    [m for m in WATER_SUBMISSION_METERS if m in enabled],
+                    f"💧 Пора подавать показания водомеров ({prop_label}).",
+                    f"⚠️ Внимание! Показания водомеров не были поданы в срок ({prop_label}).",
+                    "💧 Показания водомеров",
+                    "💧 Внести показания воды",
+                    "water",
+                ),
+                (
+                    apt.electricity_submission_day,
+                    [m for m in ELECTRICITY_METERS if m in enabled],
+                    f"⚡ Пора подавать показания электрического счётчика ({prop_label}).",
+                    f"⚠️ Внимание! Показания электрического счётчика не были поданы в срок ({prop_label}).",
+                    "⚡ Показания электрического счётчика",
+                    "⚡ Внести показания электричества",
+                    "electricity",
+                ),
+                (
+                    apt.gas_submission_day,
+                    [m for m in GAS_METERS if m in enabled],
+                    f"🔥 Пора подавать показания газового счётчика ({prop_label}).",
+                    f"⚠️ Внимание! Показания газового счётчика не были поданы в срок ({prop_label}).",
+                    "🔥 Показания газового счётчика",
+                    "🔥 Внести показания газа",
+                    "gas",
+                ),
             )
 
-            await _maybe_send_group_reminder(
-                bot=bot,
-                apt=apt,
-                cur=cur,
-                configured_day=apt.electricity_submission_day,
-                active_group_meters=[m for m in ELECTRICITY_METERS if m in enabled],
-                on_day_text=f"⚡ Пора подавать показания электрического счётчика ({prop_label}).",
-                overdue_text=f"⚠️ Внимание! Показания электрического счётчика не были поданы в срок ({prop_label}).",
-                button_label="⚡ Внести показания электричества",
-                tab="electricity",
-            )
+            for configured_day, active_meters, on_day_txt, overdue_txt, bullet_base, btn_lbl, tab in meter_defs:
+                if not configured_day or not active_meters:
+                    continue
+                if await crud.has_readings_this_month(apt.id, active_meters, today=cur):
+                    continue
+                eff_day = effective_submission_day(configured_day, cur.year, cur.month)
+                if cur.day == eff_day:
+                    meter_items.append({
+                        "single_text": on_day_txt,
+                        "bullet": bullet_base,
+                        "button_label": btn_lbl,
+                        "tab": tab,
+                        "is_overdue": False,
+                    })
+                elif cur.day > eff_day and (cur.day - eff_day) % 3 == 0:
+                    meter_items.append({
+                        "single_text": overdue_txt,
+                        "bullet": f"{bullet_base} (просрочено)",
+                        "button_label": btn_lbl,
+                        "tab": tab,
+                        "is_overdue": True,
+                    })
 
-            await _maybe_send_group_reminder(
-                bot=bot,
-                apt=apt,
-                cur=cur,
-                configured_day=apt.gas_submission_day,
-                active_group_meters=[m for m in GAS_METERS if m in enabled],
-                on_day_text=f"🔥 Пора подавать показания газового счётчика ({prop_label}).",
-                overdue_text=f"⚠️ Внимание! Показания газового счётчика не были поданы в срок ({prop_label}).",
-                button_label="🔥 Внести показания газа",
-                tab="gas",
-            )
+            # Housing services (kapremont, garbage, management_company) — owners only, BOTH fixed and non-fixed
+            housing_cfg = get_apartment_housing_services(apt)
+            for svc in ALL_HOUSING_SERVICES:
+                scfg = housing_cfg[svc]
+                if not scfg["enabled"] or not scfg["submission_day"]:
+                    continue
+                eff_day = effective_submission_day(scfg["submission_day"], cur.year, cur.month)
+                svc_label = HOUSING_SERVICE_LABELS[svc]
+                svc_plain = HOUSING_SERVICE_PLAIN_LABELS[svc]
+                if scfg["fixed"]:
+                    if cur.day == eff_day:
+                        owner_extra_items.append({
+                            "single_text": f"{svc_label}: напоминание по фиксированному тарифу ({prop_label}).",
+                            "bullet": f"{svc_label} (фиксированный тариф)",
+                            "button_label": "📊 Открыть обзор",
+                            "tab": "dashboard",
+                            "is_overdue": False,
+                        })
+                else:
+                    if await crud.has_service_charge_this_month(apt.id, svc, today=cur):
+                        continue
+                    if cur.day == eff_day:
+                        owner_extra_items.append({
+                            "single_text": f"{svc_label}: пора внести сумму за месяц ({prop_label}).",
+                            "bullet": f"{svc_label} (внести сумму)",
+                            "button_label": f"🏢 Внести: {svc_plain}",
+                            "tab": "housing",
+                            "is_overdue": False,
+                        })
+                    elif cur.day > eff_day and (cur.day - eff_day) % 3 == 0:
+                        owner_extra_items.append({
+                            "single_text": f"⚠️ Внимание! Сумма по услуге «{svc_plain}» не была внесена в срок ({prop_label}).",
+                            "bullet": f"{svc_label} (просрочено)",
+                            "button_label": f"🏢 Внести: {svc_plain}",
+                            "tab": "housing",
+                            "is_overdue": True,
+                        })
+
+            if not meter_items and not owner_extra_items:
+                continue
+
+            owner_ids, tenant_ids = await _get_apartment_reminder_recipients_split(apt)
+            owner_items = meter_items + owner_extra_items
+            if owner_items and owner_ids:
+                text, kb = _build_consolidated_reminder(owner_items, prop_label, apt.id)
+                for uid in owner_ids:
+                    try:
+                        await bot.send_message(chat_id=uid, text=text, reply_markup=kb, parse_mode="HTML")
+                    except Exception as e:
+                        logger.warning("Owner reminder failed for %s: %s", uid, e)
+
+            if meter_items and tenant_ids:
+                text, kb = _build_consolidated_reminder(meter_items, prop_label, apt.id)
+                for uid in tenant_ids:
+                    try:
+                        await bot.send_message(chat_id=uid, text=text, reply_markup=kb, parse_mode="HTML")
+                    except Exception as e:
+                        logger.warning("Tenant reminder failed for %s: %s", uid, e)
         except Exception:
             logger.exception("EXC-01: meter reminder failed for apartment id=%s", getattr(apt, "id", "?"))
             continue
