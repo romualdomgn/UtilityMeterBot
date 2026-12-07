@@ -108,6 +108,9 @@ class HistoricalReadingsBody(BaseModel):
     t2: StrictReadingInt | None = None
     t3: StrictReadingInt | None = None
     gas: StrictReadingInt | None = None
+    kapremont: str | float | int | None = None
+    garbage: str | float | int | None = None
+    management_company: str | float | int | None = None
     force_replace: bool = False
     allow_chronology_override: bool = False
 

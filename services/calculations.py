@@ -103,6 +103,7 @@ class HousingServiceResult:
     reference_amount: int | None
     amount: int
     submitted: bool
+    from_charge: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -114,6 +115,7 @@ class HousingServiceResult:
             "amount": self.amount,
             "cost": self.amount,
             "submitted": self.submitted,
+            "from_charge": self.from_charge,
         }
 
 
@@ -657,6 +659,7 @@ async def calculate_billing(
                 reference_amount=ref_amount,
                 amount=amount,
                 submitted=submitted,
+                from_charge=(charge_rec is not None),
             )
 
     return res

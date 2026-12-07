@@ -1300,6 +1300,9 @@ def test_ui_strings_and_removed_photo_storage_notice():
     assert 'id="quick-elec"' not in app_js
     assert 'id="quick-gas"' not in app_js
     assert "💰 Итого (предв.)" not in app_js
+    assert '"🏢 УК"' not in app_js
+    assert "hr-hs-" in app_js
+    assert "Стоимость услуг за выбранный месяц" in app_js
     for sec in ("dashboard", "submit", "history", "photo", "apartments", "families", "admin"):
         assert f'mountAiHelpButton(root, "{sec}")' in app_js
     # Phone number inputs/masks removed everywhere from UI and schemas
@@ -2709,3 +2712,113 @@ async def test_consolidated_same_day_reminders_for_meters_and_housing_services(t
     assert "водомеров" in tenant_msgs[0]["text"]
     assert "Капремонт" not in tenant_msgs[0]["text"]
     assert "Вывоз мусора" not in tenant_msgs[0]["text"]
+
+
+@pytest.mark.asyncio
+async def test_historical_readings_supports_housing_services_and_history_months(temp_db, monkeypatch):
+    fam = await crud.create_family("Семья Исторические Услуги")
+    apt = await crud.create_apartment("123", fam.id, enabled_meters=["cold_water"])
+    await crud.get_or_create_user(201, name="Владелец", role="landlord", family_id=fam.id)
+    u_t, _ = await crud.get_or_create_user(301, name="Наниматель", role="tenant", family_id=fam.id)
+    await crud.link_user_to_apartment(apt.id, u_t.id, role="tenant")
+
+    ll = WebAppUser(telegram_id=201, role="landlord", family_id=fam.id, name="Владелец")
+    tenant = WebAppUser(telegram_id=301, role="tenant", family_id=fam.id, name="Наниматель")
+
+    monkeypatch.setattr(apt_router, "local_today", lambda: datetime.date(2026, 12, 7))
+    monkeypatch.setattr(read_router, "local_today", lambda: datetime.date(2026, 12, 7))
+    monkeypatch.setattr(calculations, "local_today", lambda: datetime.date(2026, 12, 7))
+    monkeypatch.setattr(config, "local_today", lambda: datetime.date(2026, 12, 7))
+
+    # Enable kapremont (fixed), garbage (non-fixed), management_company (non-fixed)
+    await apt_router.api_update_housing_services(
+        apt.id,
+        HousingServicesBody(
+            kapremont_enabled=True,
+            kapremont_fixed=True,
+            kapremont_rate="1000",
+            garbage_enabled=True,
+            garbage_fixed=False,
+            garbage_rate="300",
+            management_company_enabled=True,
+            management_company_fixed=False,
+            management_company_rate="2500",
+            effective_year=2026,
+            effective_month=1,
+        ),
+        user=ll,
+    )
+
+    # 1. Submit ONLY historical housing service costs for Aug 2025 (no meter readings!) with rounding
+    r_aug = await read_router.api_submit_historical_readings(
+        apt.id,
+        HistoricalReadingsBody(
+            year=2025,
+            month=8,
+            kapremont="950.6",
+            garbage="280.4",
+            management_company="2350.5",
+        ),
+        user=ll,
+    )
+    assert r_aug["ok"] is True
+    assert r_aug["saved_count"] == 3
+    hs_aug = r_aug["billing"]["housing_services"]
+    assert hs_aug["kapremont"]["amount"] == 951 and hs_aug["kapremont"]["from_charge"] is True
+    assert hs_aug["garbage"]["amount"] == 280 and hs_aug["garbage"]["from_charge"] is True
+    assert hs_aug["management_company"]["amount"] == 2351 and hs_aug["management_company"]["from_charge"] is True
+    assert r_aug["billing"]["grand_total"] == 951 + 280 + 2351
+
+    # 2. Duplicate historical housing cost for same month prompts confirmation, then replaces with force_replace=True
+    r_dup = await read_router.api_submit_historical_readings(
+        apt.id,
+        HistoricalReadingsBody(year=2025, month=8, management_company="2400"),
+        user=ll,
+    )
+    assert r_dup["ok"] is False and r_dup["needs_confirm_replace"] is True
+    assert "management_company" in r_dup["existing_services"]
+
+    r_rep = await read_router.api_submit_historical_readings(
+        apt.id,
+        HistoricalReadingsBody(year=2025, month=8, management_company="2400", force_replace=True),
+        user=ll,
+    )
+    assert r_rep["ok"] is True
+    assert r_rep["billing"]["housing_services"]["management_company"]["amount"] == 2400
+
+    # 3. Landlord api_history includes Aug 2025 in months; tenant api_history does NOT leak service-only month
+    ll_hist = await read_router.api_history(apt.id, year=2025, month=8, user=ll)
+    assert {"year": 2025, "month": 8} in ll_hist["months"]
+    assert ll_hist["billing"]["housing_services"]["management_company"]["amount"] == 2400
+
+    t_hist = await read_router.api_history(apt.id, year=2025, month=8, user=tenant)
+    assert {"year": 2025, "month": 8} not in t_hist["months"]
+    assert t_hist["billing"]["housing_services"] == {}
+
+    # 4. Submitting a disabled service is rejected with 400
+    await apt_router.api_update_housing_services(
+        apt.id,
+        HousingServicesBody(
+            kapremont_enabled=True,
+            kapremont_fixed=True,
+            garbage_enabled=False,
+            garbage_fixed=False,
+            management_company_enabled=True,
+            management_company_fixed=False,
+            effective_year=2026,
+            effective_month=1,
+        ),
+        user=ll,
+    )
+    with pytest.raises(HTTPException) as exc_dis:
+        await read_router.api_submit_historical_readings(
+            apt.id,
+            HistoricalReadingsBody(year=2025, month=9, garbage="300"),
+            user=ll,
+        )
+    assert exc_dis.value.status_code == 400
+
+    # 5. Statistics includes Aug 2025 with the exact historical housing amounts
+    ll_stats = await read_router.api_statistics(apt.id, user=ll)
+    assert "2025-8" in ll_stats["monthly"]
+    assert ll_stats["monthly"]["2025-8"]["housing_services"]["management_company"]["amount"] == 2400

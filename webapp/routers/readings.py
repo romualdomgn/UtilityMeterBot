@@ -227,8 +227,13 @@ async def api_history(
     if (year is None) != (month is None):
         raise HTTPException(400, "Необходимо указать одновременно год и месяц")
 
-    months = await crud.get_reading_months(apt_id)
     inc_housing = user.role != "tenant"
+    reading_months = await crud.get_reading_months(apt_id)
+    if inc_housing:
+        svc_months = await crud.get_service_charge_months(apt_id)
+        months = sorted(set(reading_months) | set(svc_months), reverse=True)
+    else:
+        months = reading_months
     if year is not None and month is not None:
         if not (MIN_HISTORY_YEAR <= year <= MAX_HISTORY_YEAR):
             raise HTTPException(400, f"Некорректный год (допустимо {MIN_HISTORY_YEAR}–{MAX_HISTORY_YEAR})")
@@ -291,8 +296,21 @@ async def api_submit_historical_readings(
         for mt in ALL_METERS
         if getattr(body, mt, None) is not None
     }
-    if not meters:
-        raise HTTPException(400, "Укажите показание хотя бы одного счётчика")
+    housing_amounts: dict[str, int] = {}
+    for svc in ALL_HOUSING_SERVICES:
+        raw_val = getattr(body, svc, None)
+        if raw_val in (None, ""):
+            continue
+        try:
+            dec_val = Decimal(str(raw_val).strip().replace(" ", "").replace("\u00a0", "").replace(",", "."))
+            if not dec_val.is_finite() or dec_val < Decimal("0") or dec_val > Decimal("100000000"):
+                raise ValueError
+            housing_amounts[svc] = int(dec_val.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+        except (InvalidOperation, ValueError):
+            raise HTTPException(400, f"Некорректная сумма для «{HOUSING_SERVICE_PLAIN_LABELS[svc]}»")
+
+    if not meters and not housing_amounts:
+        raise HTTPException(400, "Укажите показание счётчика или стоимость услуги")
 
     try:
         outcome = await operations.submit_historical_readings_atomic(
@@ -300,6 +318,7 @@ async def api_submit_historical_readings(
             year=body.year,
             month=body.month,
             meters=meters,
+            housing_amounts=housing_amounts,
             submitted_by=user.telegram_id,
             today=local_today(),
             force_replace=body.force_replace,
@@ -313,13 +332,17 @@ async def api_submit_historical_readings(
         raise HTTPException(400, str(e))
 
     if outcome.status == "needs_confirm_replace":
-        labels = ", ".join(METER_PLAIN_LABELS.get(mt, mt) for mt in outcome.existing_meters)
+        lbl_list = [METER_PLAIN_LABELS.get(mt, mt) for mt in outcome.existing_meters] + [
+            HOUSING_SERVICE_PLAIN_LABELS.get(svc, svc) for svc in outcome.existing_services
+        ]
+        labels = ", ".join(lbl_list)
         return {
             "ok": False,
             "needs_confirm_replace": True,
             "existing_meters": outcome.existing_meters,
+            "existing_services": outcome.existing_services,
             "warning": (
-                f"За {body.month:02d}.{body.year} уже есть сохранённые показания ({labels}). "
+                f"За {body.month:02d}.{body.year} уже есть сохранённые данные ({labels}). "
                 f"Заменить их новыми значениями?"
             ),
         }
@@ -343,129 +366,10 @@ async def api_submit_historical_readings(
             ),
         }
 
-    billing = (await calculate_billing(apt_id, year=body.year, month=body.month)).to_dict()
+    billing = (
+        await calculate_billing(apt_id, year=body.year, month=body.month, include_housing_services=True)
+    ).to_dict()
     return {"ok": True, "saved_count": outcome.saved_count, "billing": billing}
-
-
-@router.put("/api/readings/{reading_id}")
-async def api_correct_reading(
-    reading_id: int, body: ReadingCorrectionBody, user: WebAppUser = Depends(get_current_user)
-):
-    require_role(user, ("admin", "landlord"))
-    if body.value < 0:
-        raise HTTPException(400, "Значение не может быть отрицательным")
-    reading = await crud.get_reading_by_id(reading_id)
-    if not reading:
-        raise HTTPException(404, "Показание не найдено")
-    if not await user_can_access_apartment(user.telegram_id, reading.apartment_id):
-        raise HTTPException(403, "Нет доступа")
-
-    try:
-        _, old_val, new_val = await operations.correct_reading_atomic(
-            reading_id, body.value, user.telegram_id
-        )
-    except PermissionError as e:
-        raise HTTPException(403, str(e))
-    except LookupError as e:
-        raise HTTPException(404, str(e))
-    except ValueError as e:
-        raise HTTPException(400, str(e))
-    return {"ok": True, "old_value": old_val, "new_value": new_val}
-
-
-@router.post("/api/apartments/{apt_id}/photo")
-async def api_upload_photo(
-    apt_id: int,
-    request: Request,
-    file: UploadFile = File(...),
-    comment: str = Form(default="", max_length=500),
-    user: WebAppUser = Depends(get_current_user),
-):
-    if not await user_can_access_apartment(user.telegram_id, apt_id):
-        raise HTTPException(403, "Нет доступа к объекту недвижимости")
-
-    if user.telegram_id in _INFLIGHT_PHOTO_USERS:
-        raise HTTPException(429, "Предыдущее фото ещё отправляется. Подождите несколько секунд.")
-
-    content_len = getattr(request, "headers", {}).get("content-length")
-    if content_len:
-        try:
-            if int(content_len) > MAX_PHOTO_BYTES + 1024 * 1024:
-                raise HTTPException(413, "Файл превышает максимально допустимый размер 10 МБ")
-        except ValueError:
-            pass
-
-    _INFLIGHT_PHOTO_USERS.add(user.telegram_id)
-    tmp_path: Path | None = None
-    total_size = 0
-    detected_ext: str | None = None
-    fd = None
-    try:
-        first_chunk = await file.read(CHUNK_SIZE)
-        if not first_chunk:
-            raise HTTPException(400, "Файл пуст")
-        detected_ext = _detect_image_extension(first_chunk)
-        if detected_ext is None:
-            raise HTTPException(
-                400,
-                "Неподдерживаемый формат файла. Загрузите изображение в формате JPEG, PNG, WebP или GIF.",
-            )
-
-        fd_num, raw_name = tempfile.mkstemp(prefix=f"umb_photo_{apt_id}_", suffix=detected_ext)
-        tmp_path = Path(raw_name)
-        fd = os.fdopen(fd_num, "wb")
-
-        chunk = first_chunk
-        while chunk:
-            total_size += len(chunk)
-            if total_size > MAX_PHOTO_BYTES:
-                raise HTTPException(413, "Файл превышает максимально допустимый размер 10 МБ")
-            await asyncio.to_thread(fd.write, chunk)
-            chunk = await file.read(CHUNK_SIZE)
-
-        await asyncio.to_thread(fd.close)
-        fd = None
-
-        # P1-03: re-verify access right before forwarding to Telegram
-        if not await user_can_access_apartment(user.telegram_id, apt_id):
-            raise HTTPException(403, "Нет доступа к объекту недвижимости")
-        apt = await crud.get_apartment(apt_id)
-        if not apt:
-            raise HTTPException(404, "Объект недвижимости не найден")
-
-        delivery = await forward_meter_photo_detailed(
-            bot=request.app.state.bot,
-            apt_id=apt_id,
-            filepath=tmp_path,
-            sender_tg_id=user.telegram_id,
-            sender_name=user.name,
-            comment=comment,
-        )
-        await crud.add_audit_log(
-            user.telegram_id,
-            "upload_photo_webapp",
-            f"Объект id={apt_id}, отправлено={delivery['sent']}/{delivery['attempted']}",
-            family_id=apt.family_id,
-        )
-        return {
-            "ok": True,
-            "recipients_count": delivery["sent"],
-            "attempted": delivery["attempted"],
-            "sent": delivery["sent"],
-            "failed": delivery["failed"],
-        }
-    finally:
-        _INFLIGHT_PHOTO_USERS.discard(user.telegram_id)
-        if fd is not None:
-            try:
-                fd.close()
-            except OSError:
-                pass
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
 
 
 @router.post("/api/apartments/{apt_id}/readings/housing")

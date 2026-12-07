@@ -944,6 +944,7 @@ async def update_apartment_settings_atomic(
 class HistoricalSubmitOutcome:
     status: str  # "saved" | "needs_confirm_replace" | "needs_confirm_chronology"
     existing_meters: list[str] = field(default_factory=list)
+    existing_services: list[str] = field(default_factory=list)
     violations: list[dict] = field(default_factory=list)
     saved_count: int = 0
 
@@ -1345,12 +1346,14 @@ async def submit_historical_readings_atomic(
     today: datetime.date,
     force_replace: bool = False,
     allow_chronology_override: bool = False,
+    housing_amounts: dict[str, int] | None = None,
 ) -> HistoricalSubmitOutcome:
-    """Insert or update meter readings for a past (or current) month for historical statistics."""
-    if not meters:
-        raise ValueError("Укажите хотя бы одно показание счётчика")
+    """Insert or update meter readings and/or housing service costs for a past (or current) month."""
+    services_map = housing_amounts or {}
+    if not meters and not services_map:
+        raise ValueError("Укажите показание счётчика или стоимость услуги")
     if (year, month) > (today.year, today.month):
-        raise ValueError("Нельзя внести показания за будущий месяц")
+        raise ValueError("Нельзя внести данные за будущий месяц")
 
     first_day = datetime.date(year, month, 1)
     next_month = (
@@ -1370,6 +1373,16 @@ async def submit_historical_readings_atomic(
             if mt not in enabled:
                 label = METER_PLAIN_LABELS.get(mt, mt)
                 raise ValueError(f"Счётчик «{label}» не подключён для этого объекта")
+
+        housing_cfg = get_apartment_housing_services(apt)
+        for svc, amt in services_map.items():
+            if svc not in ALL_HOUSING_SERVICES:
+                raise ValueError(f"Неизвестная услуга: {svc}")
+            lbl = HOUSING_SERVICE_PLAIN_LABELS[svc]
+            if not housing_cfg[svc]["enabled"]:
+                raise ValueError(f"Услуга «{lbl}» не подключена для этого объекта")
+            if amt < 0:
+                raise ValueError(f"Сумма для «{lbl}» не может быть отрицательной")
 
         existing_in_month: dict[str, list[MeterReading]] = {}
         existing_meters: list[str] = []
@@ -1392,7 +1405,6 @@ async def submit_historical_readings_atomic(
             if cur_rows:
                 existing_meters.append(mt)
 
-            # Check earlier reading (strictly before target month)
             res_prev = await s.execute(
                 select(MeterReading)
                 .where(
@@ -1413,7 +1425,6 @@ async def submit_historical_readings_atomic(
                     "neighbor_date": prev_rec.reading_date.strftime("%d.%m.%Y"),
                 })
 
-            # Check later normal reading (strictly after target month)
             res_next = await s.execute(
                 select(MeterReading)
                 .where(
@@ -1426,7 +1437,6 @@ async def submit_historical_readings_atomic(
                 .limit(1)
             )
             next_rec = res_next.scalar_one_or_none()
-            # Only flag if there is no meter replacement between target_date and next_rec
             if next_rec is not None and val > next_rec.value:
                 res_rep = await s.execute(
                     select(MeterReplacement.id)
@@ -1447,10 +1457,29 @@ async def submit_historical_readings_atomic(
                         "neighbor_date": next_rec.reading_date.strftime("%d.%m.%Y"),
                     })
 
-        if existing_meters and not force_replace:
+        existing_svc_in_month: dict[str, list[ServiceCharge]] = {}
+        existing_services: list[str] = []
+        for svc in services_map:
+            res_sc = await s.execute(
+                select(ServiceCharge)
+                .where(
+                    ServiceCharge.apartment_id == apartment_id,
+                    ServiceCharge.service_type == svc,
+                    ServiceCharge.charge_date >= first_day,
+                    ServiceCharge.charge_date < next_month,
+                )
+                .order_by(desc(ServiceCharge.charge_date), desc(ServiceCharge.id))
+            )
+            sc_rows = list(res_sc.scalars().all())
+            existing_svc_in_month[svc] = sc_rows
+            if sc_rows:
+                existing_services.append(svc)
+
+        if (existing_meters or existing_services) and not force_replace:
             return HistoricalSubmitOutcome(
                 status="needs_confirm_replace",
                 existing_meters=existing_meters,
+                existing_services=existing_services,
             )
 
         if violations and not allow_chronology_override:
@@ -1479,6 +1508,24 @@ async def submit_historical_readings_atomic(
                 ))
             details_parts.append(f"{METER_PLAIN_LABELS.get(mt, mt)}={val}")
 
+        for svc, amt in services_map.items():
+            sc_rows = existing_svc_in_month.get(svc) or []
+            if sc_rows:
+                keeper = sc_rows[0]
+                keeper.amount = amt
+                keeper.submitted_by = submitted_by
+                for dup in sc_rows[1:]:
+                    await s.delete(dup)
+            else:
+                s.add(ServiceCharge(
+                    apartment_id=apartment_id,
+                    service_type=svc,
+                    amount=amt,
+                    submitted_by=submitted_by,
+                    charge_date=target_date,
+                ))
+            details_parts.append(f"{HOUSING_SERVICE_PLAIN_LABELS.get(svc, svc)}={amt} ₽")
+
         s.add(AuditLog(
             user_telegram_id=submitted_by,
             family_id=apt.family_id,
@@ -1489,7 +1536,7 @@ async def submit_historical_readings_atomic(
             ),
         ))
         await bump_business_revision_in_session(s)
-        return HistoricalSubmitOutcome(status="saved", saved_count=len(meters))
+        return HistoricalSubmitOutcome(status="saved", saved_count=len(meters) + len(services_map))
 
 
 async def update_initial_readings_atomic(
