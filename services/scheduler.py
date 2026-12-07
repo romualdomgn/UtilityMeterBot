@@ -43,6 +43,7 @@ from services.access import (
 from services.backup import cleanup_old_photos, create_backup
 from services.calculations import fmt_date
 from services.notifications import webapp_open_kb
+from services.versioning import refresh_version_info
 
 logger = logging.getLogger(__name__)
 _JOB_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = WeakKeyDictionary()
@@ -726,6 +727,7 @@ async def run_missed_jobs_on_startup(bot: Bot, now: datetime.datetime | None = N
 
 
 def setup_scheduler(bot: Bot) -> AsyncIOScheduler:
+    refresh_version_info()
     scheduler = AsyncIOScheduler(timezone=BOT_TZ)
     # Per-family timezone & time ticker (checks every 15 minutes; idempotent via scheduler_runs)
     scheduler.add_job(

@@ -1381,6 +1381,10 @@ async def submit_historical_readings_atomic(
             lbl = HOUSING_SERVICE_PLAIN_LABELS[svc]
             if not housing_cfg[svc]["enabled"]:
                 raise ValueError(f"Услуга «{lbl}» не подключена для этого объекта")
+            if housing_cfg[svc]["fixed"]:
+                raise ValueError(
+                    f"Для услуги «{lbl}» выбран фиксированный тариф — вносите его в «Истории тарифов»"
+                )
             if amt < 0:
                 raise ValueError(f"Сумма для «{lbl}» не может быть отрицательной")
 

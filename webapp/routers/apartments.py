@@ -24,6 +24,7 @@ from database.models import (
     SINGLE_ELECTRICITY_METER,
     TARIFF_LABELS,
     get_apartment_enabled_meters,
+    get_apartment_housing_services,
     get_apartment_irrigation_mode,
     resolve_user_display_name,
 )
@@ -39,6 +40,7 @@ from services.calculations import (
     get_prev_value,
 )
 from services.ai_assistant import is_ai_enabled
+from services.versioning import get_version_info
 from services.notifications import dispatch_notification, notify_tenant_removed
 from webapp.auth import WebAppUser, get_current_user
 from webapp.schemas import (
@@ -146,6 +148,7 @@ async def api_me(request: Request = None, user: WebAppUser = Depends(get_current
 
     state_bot_user = getattr(getattr(getattr(request, "app", None), "state", None), "bot_username", None)
     bot_username = (state_bot_user or config.BOT_USERNAME or "").lstrip("@")
+    vinfo = get_version_info()
 
     return {
         "user": {
@@ -163,6 +166,9 @@ async def api_me(request: Request = None, user: WebAppUser = Depends(get_current
             "notification_hour": notif_hour,
             "notification_minute": notif_minute,
             "ai_enabled": is_ai_enabled(),
+            "version": vinfo["version"],
+            "release_date": vinfo["date"],
+            "version_label": vinfo["label"],
         },
     }
 
@@ -543,7 +549,14 @@ async def api_tariff_history(
     if not await user_can_access_apartment(user.telegram_id, apt_id):
         raise HTTPException(403, "Нет доступа")
     if category == "housing":
-        t_types = ALL_HOUSING_SERVICES
+        apt = await crud.get_apartment(apt_id)
+        housing_cfg = get_apartment_housing_services(apt)
+        t_types = tuple(
+            svc for svc in ALL_HOUSING_SERVICES
+            if housing_cfg[svc]["enabled"] and housing_cfg[svc]["fixed"]
+        )
+        if not t_types:
+            return {"items": []}
     elif category == "all":
         t_types = ALL_EXTENDED_TARIFF_TYPES
     else:
@@ -624,6 +637,9 @@ async def api_add_historical_tariffs(
     if not await user_can_access_apartment(user.telegram_id, apt_id):
         raise HTTPException(403, "Нет доступа")
 
+    apt = await crud.get_apartment(apt_id)
+    housing_cfg = get_apartment_housing_services(apt)
+
     parsed_tariffs: dict[str, Decimal] = {}
     for mt, raw_rate in body.tariffs.items():
         if mt not in ALL_EXTENDED_TARIFF_TYPES or raw_rate in (None, ""):
@@ -635,6 +651,11 @@ async def api_add_historical_tariffs(
             if not rate.is_finite() or too_small or rate > MAX_TARIFF_RATE:
                 raise ValueError
             if mt in ALL_HOUSING_SERVICES:
+                if not housing_cfg[mt]["enabled"] or not housing_cfg[mt]["fixed"]:
+                    raise HTTPException(
+                        400,
+                        f"Услуга «{TARIFF_LABELS.get(mt, mt)}» не имеет фиксированного тарифа — вносите её в «Истории показаний»",
+                    )
                 rate = rate.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
         except (InvalidOperation, ValueError):
             raise HTTPException(400, f"Некорректный тариф для {mt}")

@@ -8,6 +8,7 @@ services:
       - ./data:/app/data
       - ./.env:/app/.env
       - ./ai_knowledge:/app/ai_knowledge:ro
+      - ./.version_state.json:/app/.version_state.json
 
   tunnel:
     image: cloudflare/cloudflared:latest

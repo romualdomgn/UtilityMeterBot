@@ -1303,6 +1303,10 @@ def test_ui_strings_and_removed_photo_storage_notice():
     assert '"🏢 УК"' not in app_js
     assert "hr-hs-" in app_js
     assert "Стоимость услуг за выбранный месяц" in app_js
+    assert "function getFixedHousingServices(" in app_js
+    assert "const nonFixedHousing = getNonFixedHousingServices(apt);" in app_js
+    assert "clearHistoricalInputs();" in app_js
+    assert "version_label" in app_js
     for sec in ("dashboard", "submit", "history", "photo", "apartments", "families", "admin"):
         assert f'mountAiHelpButton(root, "{sec}")' in app_js
     # Phone number inputs/masks removed everywhere from UI and schemas
@@ -2730,7 +2734,7 @@ async def test_historical_readings_supports_housing_services_and_history_months(
     monkeypatch.setattr(calculations, "local_today", lambda: datetime.date(2026, 12, 7))
     monkeypatch.setattr(config, "local_today", lambda: datetime.date(2026, 12, 7))
 
-    # Enable kapremont (fixed), garbage (non-fixed), management_company (non-fixed)
+    # Enable kapremont (FIXED), garbage (NON-FIXED), management_company (NON-FIXED)
     await apt_router.api_update_housing_services(
         apt.id,
         HousingServicesBody(
@@ -2749,27 +2753,57 @@ async def test_historical_readings_supports_housing_services_and_history_months(
         user=ll,
     )
 
-    # 1. Submit ONLY historical housing service costs for Aug 2025 (no meter readings!) with rounding
+    # 1. Fixed service (kapremont) MUST appear in housing tariff history; non-fixed (garbage, UK) MUST NOT!
+    h_hist = await apt_router.api_tariff_history(apt.id, category="housing", user=ll)
+    h_types = {i["tariff_type"] for i in h_hist["items"]}
+    assert h_types == {"kapremont"}
+
+    # Adding a historical tariff for non-fixed garbage is rejected with 400
+    with pytest.raises(HTTPException) as exc_nf_th:
+        await apt_router.api_add_historical_tariffs(
+            apt.id,
+            HistoricalTariffsBody(year=2025, month=1, tariffs={"garbage": "280"}),
+            user=ll,
+        )
+    assert exc_nf_th.value.status_code == 400
+
+    # Adding a historical tariff for fixed kapremont succeeds
+    ok_fix_th = await apt_router.api_add_historical_tariffs(
+        apt.id,
+        HistoricalTariffsBody(year=2025, month=1, tariffs={"kapremont": "950"}),
+        user=ll,
+    )
+    assert ok_fix_th["ok"] is True
+
+    # 2. Fixed service (kapremont) MUST BE REJECTED in "История показаний" (api_submit_historical_readings)
+    with pytest.raises(HTTPException) as exc_fix_hr:
+        await read_router.api_submit_historical_readings(
+            apt.id,
+            HistoricalReadingsBody(year=2025, month=8, kapremont="950"),
+            user=ll,
+        )
+    assert exc_fix_hr.value.status_code == 400
+
+    # 3. Submit ONLY non-fixed historical housing service costs for Aug 2025 with rounding
     r_aug = await read_router.api_submit_historical_readings(
         apt.id,
         HistoricalReadingsBody(
             year=2025,
             month=8,
-            kapremont="950.6",
             garbage="280.4",
             management_company="2350.5",
         ),
         user=ll,
     )
     assert r_aug["ok"] is True
-    assert r_aug["saved_count"] == 3
+    assert r_aug["saved_count"] == 2
     hs_aug = r_aug["billing"]["housing_services"]
-    assert hs_aug["kapremont"]["amount"] == 951 and hs_aug["kapremont"]["from_charge"] is True
+    assert hs_aug["kapremont"]["amount"] == 950 and hs_aug["kapremont"]["from_charge"] is False
     assert hs_aug["garbage"]["amount"] == 280 and hs_aug["garbage"]["from_charge"] is True
     assert hs_aug["management_company"]["amount"] == 2351 and hs_aug["management_company"]["from_charge"] is True
-    assert r_aug["billing"]["grand_total"] == 951 + 280 + 2351
+    assert r_aug["billing"]["grand_total"] == 950 + 280 + 2351
 
-    # 2. Duplicate historical housing cost for same month prompts confirmation, then replaces with force_replace=True
+    # 4. Duplicate historical housing cost for same month prompts confirmation, then replaces with force_replace=True
     r_dup = await read_router.api_submit_historical_readings(
         apt.id,
         HistoricalReadingsBody(year=2025, month=8, management_company="2400"),
@@ -2786,7 +2820,7 @@ async def test_historical_readings_supports_housing_services_and_history_months(
     assert r_rep["ok"] is True
     assert r_rep["billing"]["housing_services"]["management_company"]["amount"] == 2400
 
-    # 3. Landlord api_history includes Aug 2025 in months; tenant api_history does NOT leak service-only month
+    # 5. Landlord api_history includes Aug 2025 in months; tenant api_history does NOT leak service-only month
     ll_hist = await read_router.api_history(apt.id, year=2025, month=8, user=ll)
     assert {"year": 2025, "month": 8} in ll_hist["months"]
     assert ll_hist["billing"]["housing_services"]["management_company"]["amount"] == 2400
@@ -2795,7 +2829,7 @@ async def test_historical_readings_supports_housing_services_and_history_months(
     assert {"year": 2025, "month": 8} not in t_hist["months"]
     assert t_hist["billing"]["housing_services"] == {}
 
-    # 4. Submitting a disabled service is rejected with 400
+    # 6. Submitting a disabled service is rejected with 400
     await apt_router.api_update_housing_services(
         apt.id,
         HousingServicesBody(
@@ -2818,7 +2852,62 @@ async def test_historical_readings_supports_housing_services_and_history_months(
         )
     assert exc_dis.value.status_code == 400
 
-    # 5. Statistics includes Aug 2025 with the exact historical housing amounts
+    # 7. Statistics includes Aug 2025 with the exact historical housing amounts
     ll_stats = await read_router.api_statistics(apt.id, user=ll)
     assert "2025-8" in ll_stats["monthly"]
     assert ll_stats["monthly"]["2025-8"]["housing_services"]["management_company"]["amount"] == 2400
+
+
+@pytest.mark.asyncio
+async def test_auto_versioning_sha256_mtime_bump_and_api_me(temp_db, tmp_path):
+    import json as _json
+    import os as _os
+    from services import versioning
+
+    proj = tmp_path / "proj"
+    sub = proj / "sub"
+    sub.mkdir(parents=True)
+    f1 = proj / "main.py"
+    f2 = sub / "helper.py"
+    f1.write_text("print('v1')\n", encoding="utf-8")
+    f2.write_text("x = 1\n", encoding="utf-8")
+
+    # Set deterministic mtime = 07.12.2026 12:00 UTC+5
+    tz5 = datetime.timezone(datetime.timedelta(hours=5))
+    t1 = datetime.datetime(2026, 12, 7, 12, 0, tzinfo=tz5).timestamp()
+    _os.utime(f1, (t1, t1))
+    _os.utime(f2, (t1, t1))
+
+    state_file = proj / ".version_state.json"
+
+    # 1. First run creates .version_state.json with build 8 (1.5.8) and date 07.12.2026
+    v1 = versioning.compute_project_version(project_root=proj, state_file=state_file, tz=tz5)
+    assert v1["build"] == 8
+    assert v1["version"] == "1.5.8"
+    assert v1["date"] == "07.12.2026"
+    assert v1["label"] == "Last update 07.12.2026, ver.1.5.8"
+    saved = _json.loads(state_file.read_text(encoding="utf-8"))
+    assert saved["build"] == 8 and saved["date"] == "07.12.2026" and len(saved["hash"]) == 64
+
+    # 2. Restart without .py changes keeps exact same build & date (even if non-.py file changes)
+    (proj / "README.md").write_text("docs\n", encoding="utf-8")
+    v2 = versioning.compute_project_version(project_root=proj, state_file=state_file, tz=tz5)
+    assert v2["build"] == 8
+    assert v2["date"] == "07.12.2026"
+    assert v2["hash"] == v1["hash"]
+
+    # 3. Updating any .py file increments build +1 and updates date from latest mtime
+    f2.write_text("x = 2\n", encoding="utf-8")
+    t2 = datetime.datetime(2026, 12, 10, 15, 30, tzinfo=tz5).timestamp()
+    _os.utime(f2, (t2, t2))
+    v3 = versioning.compute_project_version(project_root=proj, state_file=state_file, tz=tz5)
+    assert v3["build"] == 9
+    assert v3["version"] == "1.5.9"
+    assert v3["date"] == "10.12.2026"
+    assert v3["label"] == "Last update 10.12.2026, ver.1.5.9"
+
+    # 4. api_me exposes version_label in app_info
+    admin = WebAppUser(telegram_id=100, role="admin", family_id=None, name="Admin")
+    me = await apt_router.api_me(user=admin)
+    assert me["app_info"]["version"].startswith("1.5.")
+    assert me["app_info"]["version_label"].startswith("Last update ")

@@ -117,6 +117,11 @@ function getNonFixedHousingServices(apt) {
   if (!apt) return [];
   return HOUSING_SERVICE_META.filter(s => Boolean(apt[`${s.id}_enabled`]) && !Boolean(apt[`${s.id}_fixed`]));
 }
+
+function getFixedHousingServices(apt) {
+  if (!apt) return [];
+  return HOUSING_SERVICE_META.filter(s => Boolean(apt[`${s.id}_enabled`]) && Boolean(apt[`${s.id}_fixed`]));
+}
 const ELECTRICITY_METER_META = METER_META.filter(m => m.group === "electricity");
 const MULTI_ELEC_IDS = ["t1", "t2", "t3"];
 const DEFAULT_NEW_METERS = ["cold_water", "hot_water", "t"];
@@ -3521,7 +3526,8 @@ function openAddHistoricalTariffModal(aptId, category = "meters") {
   const fields = [];
   const fieldIds = [];
   if (isHousing) {
-    for (const svc of HOUSING_SERVICE_META) {
+    const fixedServices = getFixedHousingServices(apt);
+    for (const svc of fixedServices) {
       fields.push(`<div class="field"><label>${esc(svc.label)} (₽/мес)</label><input type="text" inputmode="decimal" id="ht-${svc.id}" placeholder="Не изменять" /></div>`);
       fieldIds.push(svc.id);
     }
@@ -3561,7 +3567,7 @@ function openAddHistoricalTariffModal(aptId, category = "meters") {
         <select id="ht-year">${buildYearOptions(defYear, 2010, now.getFullYear())}</select>
       </div>
     </div>
-    <div class="${isHousing ? "" : "grid-2"}">${fields.join("") || '<p class="small muted">Нет подключённых позиций.</p>'}</div>
+    <div class="${isHousing ? "" : "grid-2"}">${fields.join("") || (isHousing ? '<p class="small muted">Нет подключённых услуг с фиксированным тарифом.</p>' : '<p class="small muted">Нет подключённых позиций.</p>')}</div>
   `;
 
   openModal(`➕ Тариф за прошлый период — ${propShort(apt)}`, bodyHtml, [
@@ -3726,12 +3732,11 @@ async function openTariffHistoryModal(aptId, initialEditMode = false, category =
               </div>
             </div>
           </div>`).join("")
-      : `<p class="muted">История тарифов пуста.</p>`;
+      : `<p class="muted">${isHousing && !getFixedHousingServices(apt).length ? "Нет услуг с фиксированным тарифом. Архив нефиксированных услуг находится в разделе «Начальные показания → История показаний»." : "История тарифов пуста."}</p>`;
 
+    const canAddHist = !isHousing || getFixedHousingServices(apt).length > 0;
     openModal(`📋 История тарифов — ${propShort(apt)}`, `
-      <div style="margin-bottom:10px">
-        <button type="button" class="btn btn-secondary" id="btn-add-hist-tariff">➕ Внести тариф за прошлый период</button>
-      </div>
+      ${canAddHist ? `<div style="margin-bottom:10px"><button type="button" class="btn btn-secondary" id="btn-add-hist-tariff">➕ Внести тариф за прошлый период</button></div>` : ""}
       <div id="tariff-hist-list" style="max-height:46vh;overflow:auto">${listHtml}</div>
     `, [
       {
@@ -4146,20 +4151,20 @@ function openTariffsModal(aptId) {
   });
 }
 
-function openHistoricalReadingsModal(aptId) {
+function openHistoricalReadingsModal(aptId, initialYear = null, initialMonth = null) {
   const apt = state.aptDetail?.apartment;
   if (!apt || apt.id !== aptId) return;
   const enabled = getEnabledMeters(apt);
   const enabledMeta = METER_META.filter(m => enabled.includes(m.id));
-  const enabledHousing = getEnabledHousingServices(apt);
-  if (!enabledMeta.length && !enabledHousing.length) {
-    return showToast("Для объекта не подключено ни одного счётчика или услуги", "error");
+  const nonFixedHousing = getNonFixedHousingServices(apt);
+  if (!enabledMeta.length && !nonFixedHousing.length) {
+    return showToast("Для объекта не подключено ни одного счётчика или нефиксированной услуги", "error");
   }
 
   const now = new Date();
   const prevMonthDate = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-  let selectedYear = prevMonthDate.getFullYear();
-  let selectedMonth = prevMonthDate.getMonth() + 1;
+  const selectedYear = Number.isInteger(initialYear) ? initialYear : prevMonthDate.getFullYear();
+  const selectedMonth = Number.isInteger(initialMonth) ? initialMonth : (prevMonthDate.getMonth() + 1);
   let loadSeq = 0;
 
   const parseHistoricalAmount = (raw) => {
@@ -4178,11 +4183,11 @@ function openHistoricalReadingsModal(aptId) {
     </div>
   `).join("");
 
-  const housingFieldsHtml = enabledHousing.length
+  const housingFieldsHtml = nonFixedHousing.length
     ? `
       <div class="section-label mt-8">🏢 Стоимость услуг за выбранный месяц (₽)</div>
       <div class="grid-2">
-        ${enabledHousing.map(svc => `
+        ${nonFixedHousing.map(svc => `
           <div class="field">
             <label>${esc(svc.label)} (₽)</label>
             <input type="text" inputmode="decimal" autocomplete="off" id="hr-hs-${svc.id}" placeholder="Не изменять" />
@@ -4192,7 +4197,7 @@ function openHistoricalReadingsModal(aptId) {
     : "";
 
   const bodyHtml = `
-    <p class="small muted">Выберите любой прошлый месяц и год и внесите показания счётчиков${enabledHousing.length ? " и/или стоимость услуг" : ""} — данные сразу отразятся в разделе «📈 Статистика».</p>
+    <p class="small muted">Выберите любой прошлый месяц и год и внесите показания счётчиков${nonFixedHousing.length ? " и/или стоимость нефиксированных услуг" : ""} — данные сразу отразятся в разделе «📈 Статистика».</p>
     <div class="field mt-8">
       <label>📅 Месяц и год</label>
       <div class="month-year-grid">
@@ -4205,7 +4210,31 @@ function openHistoricalReadingsModal(aptId) {
     ${housingFieldsHtml}
   `;
 
-  const submitHistorical = async (year, month, payloadMap, forceReplace = false, allowChronology = false) => {
+  const clearHistoricalInputs = () => {
+    enabledMeta.forEach(m => {
+      const el = document.getElementById(`hr-${m.id}`);
+      if (el) {
+        el.value = "";
+        el.classList.remove("input-error");
+      }
+    });
+    nonFixedHousing.forEach(svc => {
+      const el = document.getElementById(`hr-hs-${svc.id}`);
+      if (el) {
+        el.value = "";
+        el.classList.remove("input-error");
+      }
+    });
+  };
+
+  const submitHistorical = async (
+    year,
+    month,
+    payloadMap,
+    forceReplace = false,
+    allowChronology = false,
+    fromConfirm = false,
+  ) => {
     try {
       const res = await api(`/api/apartments/${aptId}/readings/historical`, {
         method: "POST",
@@ -4222,12 +4251,20 @@ function openHistoricalReadingsModal(aptId) {
           openModal("⚠️ Заменить данные за месяц?", `<p>${esc(res.warning)}</p>`, [
             {
               label: "Заменить",
-              onClick: () => submitHistorical(year, month, payloadMap, true, allowChronology),
+              onClick: () => submitHistorical(year, month, payloadMap, true, allowChronology, true),
             },
-            { label: "Отмена", cls: "btn-secondary" },
+            {
+              label: "Отмена",
+              cls: "btn-secondary",
+              onClick: () => {
+                closeModal(true);
+                openHistoricalReadingsModal(aptId, year, month);
+                return false;
+              },
+            },
           ]);
         }, 0);
-        return true;
+        return false;
       }
       if (res.needs_confirm_chronology) {
         const warnHtml = String(res.warning || "")
@@ -4239,17 +4276,33 @@ function openHistoricalReadingsModal(aptId) {
           openModal("⚠️ Проверка хронологии показаний", warnHtml, [
             {
               label: "Сохранить",
-              onClick: () => submitHistorical(year, month, payloadMap, true, true),
+              onClick: () => submitHistorical(year, month, payloadMap, true, true, true),
             },
-            { label: "Отмена", cls: "btn-secondary" },
+            {
+              label: "Отмена",
+              cls: "btn-secondary",
+              onClick: () => {
+                closeModal(true);
+                openHistoricalReadingsModal(aptId, year, month);
+                return false;
+              },
+            },
           ]);
         }, 0);
-        return true;
+        return false;
       }
       showToast(`✅ Данные за ${MONTH_FULL_RU[month]} ${year} сохранены`);
       await loadApartmentDetail(aptId);
       await renderTab();
-      return true;
+      if (fromConfirm) {
+        closeModal(true);
+        openHistoricalReadingsModal(aptId, year, month);
+        return false;
+      }
+      clearHistoricalInputs();
+      await refreshExistingForMonth();
+      setTimeout(updateReady, 0);
+      return false;
     } catch (err) {
       showToast("❌ " + err.message, "error");
       return false;
@@ -4276,7 +4329,7 @@ function openHistoricalReadingsModal(aptId) {
           }
           payloadMap[m.id] = parsed.value;
         }
-        for (const svc of enabledHousing) {
+        for (const svc of nonFixedHousing) {
           const el = document.getElementById(`hr-hs-${svc.id}`);
           if (!el) continue;
           const parsed = parseHistoricalAmount(el.value);
@@ -4291,7 +4344,7 @@ function openHistoricalReadingsModal(aptId) {
           showToast("Введите показание счётчика или стоимость услуги", "error");
           return false;
         }
-        return await submitHistorical(year, month, payloadMap, false, false);
+        return await submitHistorical(year, month, payloadMap, false, false, false);
       },
     },
     { label: "Назад", cls: "btn-secondary" },
@@ -4309,7 +4362,7 @@ function openHistoricalReadingsModal(aptId) {
       if (!p.empty && p.ok) anyValid = true;
     }
     if (!hasErr) {
-      for (const svc of enabledHousing) {
+      for (const svc of nonFixedHousing) {
         const el = document.getElementById(`hr-hs-${svc.id}`);
         if (!el) continue;
         const p = parseHistoricalAmount(el.value);
@@ -4326,7 +4379,7 @@ function openHistoricalReadingsModal(aptId) {
     attachIntMask(el);
     el?.addEventListener("input", updateReady);
   });
-  enabledHousing.forEach(svc => {
+  nonFixedHousing.forEach(svc => {
     document.getElementById(`hr-hs-${svc.id}`)?.addEventListener("input", updateReady);
   });
 
@@ -4356,14 +4409,12 @@ function openHistoricalReadingsModal(aptId) {
         }
       }
       const hsMap = resp.billing?.housing_services || {};
-      for (const svc of enabledHousing) {
+      for (const svc of nonFixedHousing) {
         const el = document.getElementById(`hr-hs-${svc.id}`);
         const hs = hsMap[svc.id];
         if (hs && hs.from_charge) {
           existingParts.push(`${svc.plain}: ${fmtNum(hs.amount)} ₽`);
           if (el) el.placeholder = `Сейчас: ${formatIntSpaces(hs.amount)} ₽`;
-        } else if (hs && hs.fixed && hs.submitted) {
-          if (el) el.placeholder = `Фикс.: ${formatIntSpaces(hs.amount)} ₽`;
         } else if (hs && hs.reference_amount !== null && hs.reference_amount !== undefined) {
           if (el) el.placeholder = `Ориентир: ${formatIntSpaces(hs.reference_amount)} ₽`;
         } else if (el) {
@@ -6281,11 +6332,11 @@ function getAppGuideTopics() {
         <ul>
           <li><b>🏠 Настройки объекта недвижимости:</b> смена типа недвижимости и адреса/номера.</li>
           <li><b>🚰 Имеющиеся счётчики:</b> выбор подключённых счётчиков воды, газа, полива и режима электричества (один тариф Т или Т1/Т2/Т3).</li>
-          <li><b>📏 Начальные показания и 📜 История показаний:</b> базовые значения счётчиков для первого расчёта, а также кнопка «📜 История показаний» для внесения показаний счётчиков и стоимости подключённых услуг («Капремонт», «Вывоз мусора», «Управляющая компания») за любой прошлый месяц и год.</li>
+          <li><b>📏 Начальные показания и 📜 История показаний:</b> базовые значения счётчиков для первого расчёта, а также кнопка «📜 История показаний» для внесения показаний счётчиков и архива стоимости нефиксированных услуг («Капремонт», «Вывоз мусора», «Управляющая компания») за любой прошлый месяц и год (окно остаётся открытым после сохранения для быстрого ввода нескольких месяцев).</li>
           <li><b>📅 Дни подачи показаний:</b> числа месяца (1–31), когда бот в ${notifAt} напомнит владельцам и нанимателям о необходимости зафиксировать показания.<div class="incomplete-banner"><b>¡ Важно !</b> Показания не передаются в управляющую компанию или в компанию-поставщик энергетических ресурсов! Передаваемое значение несёт исключительно информативную смысловую нагрузку! Обязанность по передаче показаний в управляющую компанию или в компанию-поставщик энергетических ресурсов лежит на Владельце или Нанимателе!</div></li>
           <li><b>🔔 Настройка уведомлений:</b> выбор часового пояса (с названием города) и удобного времени получения ежедневных напоминаний для семьи.</li>
           <li><b>💰 Тарифы и 📋 История тарифов:</b> при вводе тарифа указывается месяц и год начала его действия (прежний тариф автоматически сохраняется в истории); в «Истории тарифов» отображаются периоды действия, можно добавить тариф за прошлый период, а по кнопке <b>«✏️ Редактировать архивный тариф»</b> — изменить или удалить любую запись тарифа.</li>
-          <li><b>🏢 Капремонт, вывоз мусора, УК:</b> включение нужных услуг, выбор даты начала действия, суммы (округляются до целых рублей) и режима «Фиксированный тариф» (начисляется автоматически каждый месяц) или ручной подачи в разделе «💧 Подать» (с отображением ориентира суммы). Внутри доступна своя «📋 История тарифов».</li>
+          <li><b>🏢 Капремонт, вывоз мусора, УК:</b> включение нужных услуг, выбор даты начала действия, суммы (округляются до целых рублей) и режима «Фиксированный тариф» (начисляется автоматически каждый месяц; история ставок хранится в «📋 Истории тарифов») или нефиксированного режима (ручная подача в «💧 Подать», а архив за прошлые месяцы — в «📏 Начальные показания → 📜 История показаний»).</li>
         </ul>
       </div>`,
   },
@@ -6393,10 +6444,16 @@ function buildAboutAppHtml() {
     }
   }
 
+  const verLabel = String(state.appInfo?.version_label || "").trim();
+  const verHtml = verLabel
+    ? `<p class="small muted mt-12">${esc(verLabel)}</p>`
+    : "";
+
   return `
     <div class="guide-text">
       <p>Данный бот это приложение с открытым исходным кодом. Репозиторий находится по адресу ${repoHtml}.</p>
       <p>Предложения по улучшению дизайна и юзабилити (UX/UI) направлять создателю и администратору бота ${tgHtml}</p>
+      ${verHtml}
     </div>`;
 }
 
