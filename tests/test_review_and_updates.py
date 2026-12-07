@@ -1309,6 +1309,12 @@ def test_ui_strings_and_removed_photo_storage_notice():
     assert "const nonFixedHousing = getNonFixedHousingServices(apt);" in app_js
     assert "clearHistoricalInputs();" in app_js
     assert "version_label" in app_js
+    stats_fn = app_js[app_js.index("function statisticsRowsHtml("):app_js.index("function _extractResourceEntry(")]
+    assert '"Фиксированный тариф"' not in stats_fn
+    assert '"Подано"' not in stats_fn
+    series_fn = app_js[app_js.index("function renderResourceSeriesHtml("):app_js.index("async function openStatisticsCompareModal(")]
+    assert '"Фиксированный тариф"' not in series_fn
+    assert 'subline = r.fixed ? "Фиксированный тариф" : "Подано"' not in series_fn
     for sec in ("dashboard", "submit", "history", "photo", "apartments", "families", "admin"):
         assert f'mountAiHelpButton(root, "{sec}")' in app_js
     # Phone number inputs/masks removed everywhere from UI and schemas

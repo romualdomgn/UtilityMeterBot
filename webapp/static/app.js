@@ -1155,9 +1155,9 @@ function statisticsRowsHtml(billing, mode) {
 
   if (mode === "cost" && billing?.housing_services) {
     for (const hs of Object.values(billing.housing_services)) {
-      const hsSub = hs.fixed
-        ? (hs.submitted ? "Фиксированный тариф" : "Фиксированный тариф не задан")
-        : (hs.submitted ? "Подано" : "Не подано");
+      const hsSub = hs.submitted
+        ? ""
+        : (hs.fixed ? "Фиксированный тариф не задан" : "Не подано");
       const hsRight = hs.submitted
         ? `<div class="bold">${fmtNum(hs.amount)} ₽</div>`
         : `<span class="small muted">0 ₽</span>`;
@@ -1165,7 +1165,7 @@ function statisticsRowsHtml(billing, mode) {
         <div class="table-row">
           <div>
             <div class="bold">${esc(hs.label)}</div>
-            <div class="small muted">${esc(hsSub)}</div>
+            ${hsSub ? `<div class="small muted">${esc(hsSub)}</div>` : ""}
           </div>
           ${hsRight}
         </div>`);
@@ -1386,7 +1386,7 @@ function renderResourceSeriesHtml(statsData, resourceId, scope, selectedYear, mo
     if (isServiceRes) {
       if (r && r.submitted) {
         const amt = r.cost ?? r.amount ?? 0;
-        subline = r.fixed ? "Фиксированный тариф" : "Подано";
+        subline = "";
         rightHtml = `<div class="bold">${fmtNum(amt)} ₽</div>`;
         barVal = amt;
       }
@@ -1426,7 +1426,7 @@ function renderResourceSeriesHtml(statsData, resourceId, scope, selectedYear, mo
       <div class="table-row">
         <div style="flex:1;min-width:0">
           <div class="bold">${esc(e.label)}</div>
-          <div class="small muted">${esc(subline)}</div>
+          ${subline ? `<div class="small muted">${esc(subline)}</div>` : ""}
           ${barHtml}
         </div>
         <div style="margin-left:8px;text-align:right">${rightHtml}</div>
