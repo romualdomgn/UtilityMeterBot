@@ -1302,7 +1302,9 @@ def test_ui_strings_and_removed_photo_storage_notice():
     assert "💰 Итого (предв.)" not in app_js
     assert '"🏢 УК"' not in app_js
     assert "hr-hs-" in app_js
-    assert "Стоимость услуг за выбранный месяц" in app_js
+    assert "Стоимость услуг за выбранный месяц" not in app_js
+    assert "field-wide" in app_js
+    assert ".field-wide" in style_css
     assert "function getFixedHousingServices(" in app_js
     assert "const nonFixedHousing = getNonFixedHousingServices(apt);" in app_js
     assert "clearHistoricalInputs();" in app_js

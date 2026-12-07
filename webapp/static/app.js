@@ -4185,10 +4185,9 @@ function openHistoricalReadingsModal(aptId, initialYear = null, initialMonth = n
 
   const housingFieldsHtml = nonFixedHousing.length
     ? `
-      <div class="section-label mt-8">🏢 Стоимость услуг за выбранный месяц (₽)</div>
       <div class="grid-2">
         ${nonFixedHousing.map(svc => `
-          <div class="field">
+          <div class="field ${svc.id === "management_company" ? "field-wide" : ""}">
             <label>${esc(svc.label)} (₽)</label>
             <input type="text" inputmode="decimal" autocomplete="off" id="hr-hs-${svc.id}" placeholder="Не изменять" />
           </div>
