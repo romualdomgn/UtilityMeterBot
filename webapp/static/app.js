@@ -738,8 +738,8 @@ async function loadBootstrap(applyUrlTab = false) {
         if (tabParam === "water" || tabParam === "electricity" || tabParam === "gas" || (tabParam === "housing" && state.user?.role !== "tenant")) {
           state.activeTab = "submit";
           state.submitSubtab = tabParam;
-        } else if (tabParam && ["dashboard", "apartments", "families", "history", "photo", "admin"].includes(tabParam)) {
-          state.activeTab = tabParam;
+        } else if (tabParam && ["dashboard", "apartments", "families", "history", "photo", "info", "admin"].includes(tabParam)) {
+          state.activeTab = (tabParam === "history" && state.user?.role === "tenant") ? "info" : tabParam;
         }
       } else {
         state.activeTab = "dashboard";
@@ -865,8 +865,8 @@ function getNavItems() {
     return [
       { id: "dashboard", ico: "📊", label: "Обзор" },
       { id: "submit", ico: "💧", label: "Подать" },
-      { id: "history", ico: "📜", label: "История" },
       { id: "photo", ico: "📷", label: "Фото" },
+      { id: "info", ico: "ℹ️", label: "Информация" },
     ];
   }
   return [
@@ -941,6 +941,7 @@ async function renderTab() {
     if (state.activeTab === "submit") return renderSubmit(root);
     if (state.activeTab === "history") { showLoading(root, "Загружаю историю..."); return await renderHistory(root, renderSeq); }
     if (state.activeTab === "photo") return renderPhoto(root);
+    if (state.activeTab === "info") return renderInfo(root);
     if (state.activeTab === "apartments") return renderApartments(root);
     if (state.activeTab === "families") { showLoading(root, "Загружаю список людей..."); return await renderFamilies(root, renderSeq); }
     if (state.activeTab === "admin") { showLoading(root, "Загружаю панель управления..."); return await renderAdmin(root, renderSeq); }
@@ -6296,6 +6297,64 @@ async function renderFamilies(root, renderSeq = state.tabRenderSeq) {
 function getAppGuideTopics() {
   const sched = getActiveNotificationSchedule();
   const notifAt = esc(sched.fullStr);
+  if (state.user?.role === "tenant") {
+    return [
+      {
+        id: "dashboard",
+        title: "📊 Обзор и статистика",
+        html: `
+          <div class="guide-text">
+            <p>На вкладке <b>«📊 Обзор»</b> отображаются расход и итоговая стоимость потреблённых ресурсов в рублях за текущий календарный месяц по вашему объекту.</p>
+            <ul>
+              <li><b>Переключение объектов:</b> если к вам привязано несколько объектов, переключайтесь между ними кнопками-чипами вверху или списком в шапке.</li>
+              <li><b>Жёлтый значок 🟡:</b> появляется на объекте, если не сданы показания после установленного дня подачи.</li>
+              <li><b>Своё имя:</b> при необходимости вы можете изменить отображаемое имя через кнопку ✏️ рядом с именем в шапке.</li>
+              <li><b>📈 Статистика:</b> кнопка на вкладке «Обзор» открывает помесячную сводку по выбранному месяцу (в единицах измерения или в рублях), а кнопка <b>«📊 Сравнить с предыдущим периодом»</b> позволяет сравнить месяц с тем же месяцем прошлого года и посмотреть динамику по каждому ресурсу «За год» (Январь–Декабрь) или «Все данные».</li>
+            </ul>
+          </div>`,
+      },
+      {
+        id: "submit",
+        title: "💧 Подача показаний",
+        html: `
+          <div class="guide-text">
+            <p>На вкладке <b>«💧 Подать»</b> показания вводятся целыми числами по группам (Водомеры, Электричество, Газ) — можно подавать как все счётчики сразу, так и по отдельности.</p>
+            <ul>
+              <li><b>Предрасчёт:</b> при вводе сразу виден расход за месяц и ориентировочная стоимость.</li>
+              <li><b>Повторная подача в том же месяце:</b> при увеличении значения бот запросит подтверждение, чтобы исключить случайные дубли.</li>
+              <li><b>Защита от опечатки:</b> если новое значение меньше ранее переданного, ввод блокируется. При ошибочно введённых данных или замене счётчика обратитесь к владельцу объекта.</li>
+              <li><b>Напоминания:</b> в установленные дни подачи показаний (и оплаты по договору, если настроено) бот присылает напоминания в Telegram в ${notifAt}.<div class="incomplete-banner"><b>¡ Важно !</b> Показания не передаются в управляющую компанию или в компанию-поставщик энергетических ресурсов! Передаваемое значение несёт исключительно информативную смысловую нагрузку! Обязанность по передаче показаний в управляющую компанию или в компанию-поставщик энергетических ресурсов лежит на Владельце или Нанимателе!</div></li>
+            </ul>
+          </div>`,
+      },
+      {
+        id: "photo",
+        title: "📷 Отправка фото счётчиков",
+        html: `
+          <div class="guide-text">
+            <p>На вкладке <b>«📷 Фото»</b> (или напрямую в чат бота) можно отправить фотографию показаний счётчиков с комментарием:</p>
+            <ul>
+              <li><b>Мгновенная пересылка:</b> фотография отправляется владельцу объекта в Telegram без хранения файлов на сервере.</li>
+              <li><b>Поддерживаемые форматы:</b> JPEG, PNG, WebP и GIF размером до 10 МБ.</li>
+            </ul>
+          </div>`,
+      },
+      {
+        id: "ai_assistant",
+        title: "🤖 AI-ассистент по приложению",
+        html: `
+          <div class="guide-text">
+            <p>Внизу каждого раздела приложения есть кнопка <b>«🤖 Спросить ИИ о работе приложения»</b> — встроенный помощник отвечает на вопросы по работе с ботом:</p>
+            <ul>
+              <li>Нажмите кнопку, напишите вопрос и нажмите <b>«Спросить AI ассистента»</b> — можно задавать уточняющие вопросы в рамках текущего диалога.</li>
+              <li>Ассистент учитывает текущий экран и подсказывает пошаговые действия по обзору, статистике, подаче показаний и отправке фото счётчиков.</li>
+              <li>Кнопка <b>«Очистить»</b> сбрасывает историю переписки в окне помощника.</li>
+              <li>Помощник опирается только на базу знаний приложения и не имеет доступа к вашим личным показаниям, договорам или суммам.</li>
+            </ul>
+          </div>`,
+      },
+    ];
+  }
   return [
   {
     id: "dashboard",
@@ -6514,6 +6573,7 @@ const AI_SECTION_LABELS = {
   submit: "💧 Подать",
   history: "📜 История",
   photo: "📷 Фото",
+  info: "ℹ️ Информация",
   apartments: "🌆 Недвижимость",
   families: "👨‍👩‍👧‍👦 Люди",
   admin: "🔧 Управление",
@@ -6662,6 +6722,35 @@ function openAiAssistantModal(sectionId = "dashboard") {
   });
   sendBtn?.addEventListener("click", sendQuestion);
   syncControls();
+}
+
+// ── Info (Информация для нанимателя) ──────────────────────────────────
+function renderInfo(root) {
+  root.innerHTML = `
+    <div class="card">
+      <h2>ℹ️ Информация</h2>
+      <div class="settings-menu-stack">
+        <button type="button" class="btn btn-secondary settings-menu-btn" id="btn-info-about">
+          <span>ℹ️ О приложении</span>
+          <span class="settings-menu-arrow">›</span>
+        </button>
+        <button type="button" class="btn btn-secondary settings-menu-btn" id="btn-info-help">
+          <span>📖 Как пользоваться приложением</span>
+          <span class="settings-menu-arrow">›</span>
+        </button>
+      </div>
+    </div>
+  `;
+
+  document.getElementById("btn-info-about")?.addEventListener("click", () => {
+    haptic("light");
+    openAboutAppModal();
+  });
+  document.getElementById("btn-info-help")?.addEventListener("click", () => {
+    haptic("light");
+    openAppGuideModal();
+  });
+  mountAiHelpButton(root, "info");
 }
 
 // ── Management / Admin (Управление, MEDIUM-12 race-protected) ─────────

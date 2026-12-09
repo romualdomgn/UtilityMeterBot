@@ -1318,7 +1318,25 @@ def test_ui_strings_and_removed_photo_storage_notice():
     yoy_fn = app_js[app_js.index("function renderYoYComparisonHtml("):app_js.index("function renderResourceSeriesHtml(")]
     assert 'state.user?.role === "tenant"' in yoy_fn
     assert "ℹ️ За ${esc(prevTitle)} показания не внесены.</div>" in yoy_fn
-    for sec in ("dashboard", "submit", "history", "photo", "apartments", "families", "admin"):
+    nav_fn = app_js[app_js.index("function getNavItems()"):app_js.index("function renderNav()")]
+    tenant_nav = nav_fn[nav_fn.index('if (r === "tenant")'):nav_fn.index("\n  return [")]
+    assert '{ id: "history"' not in tenant_nav
+    assert '{ id: "photo", ico: "📷", label: "Фото" }' in tenant_nav
+    assert '{ id: "info", ico: "ℹ️", label: "Информация" }' in tenant_nav
+    assert tenant_nav.index('id: "photo"') < tenant_nav.index('id: "info"')
+    assert "function renderInfo(" in app_js
+    assert 'id="btn-info-about"' in app_js
+    assert 'id="btn-info-help"' in app_js
+    tenant_guide = guide_slice[guide_slice.index('if (state.user?.role === "tenant")'):guide_slice.index("\n  return [")]
+    assert 'id: "dashboard"' in tenant_guide
+    assert 'id: "submit"' in tenant_guide
+    assert 'id: "photo"' in tenant_guide
+    assert 'id: "ai_assistant"' in tenant_guide
+    for forbidden_id in ('id: "property"', 'id: "meters"', 'id: "rent"', 'id: "people"', 'id: "new_family"', 'id: "export"'):
+        assert forbidden_id not in tenant_guide
+    for forbidden_txt in ("Создание новой семьи", "Поверка и замена", "Выгрузка базы", "Резервные копии"):
+        assert forbidden_txt not in tenant_guide
+    for sec in ("dashboard", "submit", "history", "photo", "info", "apartments", "families", "admin"):
         assert f'mountAiHelpButton(root, "{sec}")' in app_js
     # Phone number inputs/masks removed everywhere from UI and schemas
     assert "phone" not in app_js.lower()
