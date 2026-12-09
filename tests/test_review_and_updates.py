@@ -1315,6 +1315,9 @@ def test_ui_strings_and_removed_photo_storage_notice():
     series_fn = app_js[app_js.index("function renderResourceSeriesHtml("):app_js.index("async function openStatisticsCompareModal(")]
     assert '"Фиксированный тариф"' not in series_fn
     assert 'subline = r.fixed ? "Фиксированный тариф" : "Подано"' not in series_fn
+    yoy_fn = app_js[app_js.index("function renderYoYComparisonHtml("):app_js.index("function renderResourceSeriesHtml(")]
+    assert 'state.user?.role === "tenant"' in yoy_fn
+    assert "ℹ️ За ${esc(prevTitle)} показания не внесены.</div>" in yoy_fn
     for sec in ("dashboard", "submit", "history", "photo", "apartments", "families", "admin"):
         assert f'mountAiHelpButton(root, "{sec}")' in app_js
     # Phone number inputs/masks removed everywhere from UI and schemas

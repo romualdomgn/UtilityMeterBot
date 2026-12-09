@@ -1296,8 +1296,11 @@ function renderYoYComparisonHtml(statsData, monthKey, mode) {
       </div>`);
   }
 
+  const isTenant = state.user?.role === "tenant";
   const noPrevHint = !prevBill
-    ? `<div class="incomplete-banner">ℹ️ За ${esc(prevTitle)} показания не внесены. Вы можете добавить их через «🌆 Недвижимость → 📏 Начальные показания → 📜 История показаний».</div>`
+    ? (isTenant
+        ? `<div class="incomplete-banner">ℹ️ За ${esc(prevTitle)} показания не внесены.</div>`
+        : `<div class="incomplete-banner">ℹ️ За ${esc(prevTitle)} показания не внесены. Вы можете добавить их через «🌆 Недвижимость → 📏 Начальные показания → 📜 История показаний».</div>`)
     : "";
 
   return `
