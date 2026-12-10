@@ -526,12 +526,35 @@ function wireTelegramLinks(container) {
 }
 
 // ── Modal dialog (MEDIUM-13: double-click & busy-close protection) ────
+function ensureModalCloseButton(modalCard) {
+  if (!modalCard) return null;
+  let closeBtn = modalCard.querySelector("#modal-close-x");
+  if (!closeBtn) {
+    closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.id = "modal-close-x";
+    closeBtn.className = "modal-close-btn";
+    closeBtn.setAttribute("aria-label", "Закрыть");
+    closeBtn.title = "Закрыть";
+    closeBtn.textContent = "✕";
+    closeBtn.addEventListener("click", () => {
+      if (state.modalBusy) return;
+      haptic("light");
+      closeModal();
+    });
+    modalCard.prepend(closeBtn);
+  }
+  closeBtn.disabled = false;
+  return closeBtn;
+}
+
 function openModal(title, bodyHtml, buttons, opts = {}) {
   state.modalBusy = false;
   const modalCard = document.querySelector("#modal-overlay .modal-card");
   if (modalCard) {
     modalCard.className = opts.cardClass ? `modal-card ${opts.cardClass}` : "modal-card";
   }
+  const closeXBtn = ensureModalCloseButton(modalCard);
   document.getElementById("modal-title").textContent = title;
   const bodyEl = document.getElementById("modal-body");
   bodyEl.innerHTML = bodyHtml;
@@ -559,6 +582,7 @@ function openModal(title, bodyHtml, buttons, opts = {}) {
       const prevStates = createdButtons.map(x => ({ el: x.el, disabled: x.el.disabled, text: x.el.textContent }));
       state.modalBusy = true;
       createdButtons.forEach(x => { x.el.disabled = true; });
+      if (closeXBtn) closeXBtn.disabled = true;
       btn.textContent = b.busyLabel || "Выполняю...";
 
       let shouldClose = true;
@@ -575,6 +599,7 @@ function openModal(title, bodyHtml, buttons, opts = {}) {
             ps.el.disabled = ps.disabled;
             ps.el.textContent = ps.text;
           });
+          if (closeXBtn) closeXBtn.disabled = false;
         }
       }
       if (shouldClose) closeModal();

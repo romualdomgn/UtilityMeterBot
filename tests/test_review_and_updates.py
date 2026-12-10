@@ -1336,6 +1336,11 @@ def test_ui_strings_and_removed_photo_storage_notice():
         assert forbidden_id not in tenant_guide
     for forbidden_txt in ("Создание новой семьи", "Поверка и замена", "Выгрузка базы", "Резервные копии"):
         assert forbidden_txt not in tenant_guide
+    assert "function ensureModalCloseButton(" in app_js
+    assert 'closeBtn.id = "modal-close-x"' in app_js
+    assert 'closeBtn.className = "modal-close-btn"' in app_js
+    assert ".modal-close-btn {" in style_css
+    assert ".modal-card #modal-title {" in style_css
     for sec in ("dashboard", "submit", "history", "photo", "info", "apartments", "families", "admin"):
         assert f'mountAiHelpButton(root, "{sec}")' in app_js
     # Phone number inputs/masks removed everywhere from UI and schemas

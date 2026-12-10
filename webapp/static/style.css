@@ -317,6 +317,7 @@ body {
   padding: 16px;
 }
 .modal-card {
+  position: relative;
   background: var(--bg);
   color: var(--text);
   border-radius: 16px;
@@ -325,6 +326,37 @@ body {
   max-width: 440px;
   max-height: 90vh;
   overflow-y: auto;
+}
+.modal-card #modal-title {
+  padding-right: 34px;
+}
+.modal-close-btn {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--bg2);
+  color: var(--hint);
+  font-size: 15px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  z-index: 2;
+  transition: background-color 0.15s, color 0.15s, opacity 0.15s;
+}
+.modal-close-btn:hover,
+.modal-close-btn:active {
+  color: var(--text);
+}
+.modal-close-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 .preview-box { background: var(--bg2); border-radius: 10px; padding: 10px 12px; font-size: 13px; margin-bottom: 12px; }
 
@@ -866,7 +898,15 @@ input.int-mask {
   font-weight: 600;
   color: var(--hint);
   margin: 0 0 6px;
+  padding-right: 30px;
   line-height: 1.25;
+}
+.ai-modal-card .modal-close-btn {
+  top: 8px;
+  right: 8px;
+  width: 26px;
+  height: 26px;
+  font-size: 13px;
 }
 
 .ai-modal-card .ai-chat-log {
