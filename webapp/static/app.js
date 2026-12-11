@@ -626,8 +626,15 @@ document.addEventListener("keydown", (e) => {
 });
 
 // ── API client (LOW-06: structured FastAPI 422 & network error parsing) ─
+function isHtmlPayload(text) {
+  const trimmed = String(text || "").trim();
+  return /^<!doctype\s+html/i.test(trimmed) || /^<html[\s>]/i.test(trimmed) || /<(head|body|title)[\s>]/i.test(trimmed);
+}
+
 function formatApiErrorDetail(detail, status) {
-  if (typeof detail === "string" && detail.trim()) return detail;
+  if (typeof detail === "string" && detail.trim()) {
+    if (!isHtmlPayload(detail)) return detail.trim();
+  }
   if (Array.isArray(detail) && detail.length) {
     const msgs = detail.map(item => {
       if (typeof item === "string") return item;
@@ -644,6 +651,9 @@ function formatApiErrorDetail(detail, status) {
   if (status === 401) return "Сессия Telegram устарела. Закройте и откройте Mini App заново.";
   if (status === 403) return "Нет доступа.";
   if (status === 413) return "Файл слишком большой.";
+  if (status === 502 || status === 503 || status === 504) {
+    return `Временный сбой связи с сервером (${status}). Повторите попытку через пару секунд.`;
+  }
   if (status >= 500) return `Ошибка сервера (${status}). Попробуйте повторить позже.`;
   return `Ошибка запроса (${status})`;
 }
@@ -656,14 +666,32 @@ async function api(path, options = {}) {
     headers["Content-Type"] = "application/json";
     fetchOpts.body = JSON.stringify(fetchOpts.body);
   }
-  let resp;
-  try {
-    resp = await fetch(path, fetchOpts);
-  } catch (_) {
-    const netErr = new Error("Нет соединения с сервером. Проверьте интернет и повторите попытку.");
-    netErr.isNetwork = true;
-    netErr.status = 0;
-    throw netErr;
+
+  const method = String(fetchOpts.method || "GET").toUpperCase();
+  const canRetry = method === "GET";
+  const maxAttempts = canRetry ? 3 : 1;
+  const retryDelays = [350, 900];
+
+  let resp = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      resp = await fetch(path, fetchOpts);
+    } catch (_) {
+      if (attempt < maxAttempts - 1) {
+        await new Promise(r => setTimeout(r, retryDelays[attempt] || 500));
+        continue;
+      }
+      const netErr = new Error("Нет соединения с сервером. Проверьте интернет и повторите попытку.");
+      netErr.isNetwork = true;
+      netErr.status = 0;
+      throw netErr;
+    }
+
+    if (canRetry && (resp.status === 502 || resp.status === 503 || resp.status === 504) && attempt < maxAttempts - 1) {
+      await new Promise(r => setTimeout(r, retryDelays[attempt] || 500));
+      continue;
+    }
+    break;
   }
 
   let data = null;
@@ -672,7 +700,11 @@ async function api(path, options = {}) {
     data = await resp.json().catch(() => null);
   } else {
     const txt = await resp.text().catch(() => "");
-    try { data = JSON.parse(txt); } catch (_) { data = { detail: txt || null }; }
+    if (isHtmlPayload(txt)) {
+      data = { detail: null };
+    } else {
+      try { data = JSON.parse(txt); } catch (_) { data = { detail: txt || null }; }
+    }
   }
 
   if (!resp.ok) {

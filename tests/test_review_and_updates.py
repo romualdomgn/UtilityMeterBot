@@ -1342,6 +1342,11 @@ def test_ui_strings_and_removed_photo_storage_notice():
     assert ".modal-close-btn {" in style_css
     assert ".modal-card #modal-title {" in style_css
     assert '{ id: "heating", label: "🌡 Теплофикация", plain: "Теплофикация", short: "Теплофикация" }' in app_js
+    main_py = (base_dir / "main.py").read_text(encoding="utf-8")
+    assert "timeout_keep_alive" in main_py
+    assert "function isHtmlPayload(" in app_js
+    assert "Временный сбой связи с сервером" in app_js
+    assert "const canRetry = method === \"GET\";" in app_js
     for sec in ("dashboard", "submit", "history", "photo", "info", "apartments", "families", "admin"):
         assert f'mountAiHelpButton(root, "{sec}")' in app_js
     # Phone number inputs/masks removed everywhere from UI and schemas

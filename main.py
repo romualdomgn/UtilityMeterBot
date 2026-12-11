@@ -111,6 +111,7 @@ async def main() -> None:
         host=WEBAPP_HOST,
         port=WEBAPP_PORT,
         log_level="info",
+        timeout_keep_alive=120,
     )
     server = uvicorn.Server(uvicorn_cfg)
 
