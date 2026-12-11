@@ -1341,6 +1341,7 @@ def test_ui_strings_and_removed_photo_storage_notice():
     assert 'closeBtn.className = "modal-close-btn"' in app_js
     assert ".modal-close-btn {" in style_css
     assert ".modal-card #modal-title {" in style_css
+    assert '{ id: "heating", label: "🌡 Теплофикация", plain: "Теплофикация", short: "Теплофикация" }' in app_js
     for sec in ("dashboard", "submit", "history", "photo", "info", "apartments", "families", "admin"):
         assert f'mountAiHelpButton(root, "{sec}")' in app_js
     # Phone number inputs/masks removed everywhere from UI and schemas
@@ -2945,3 +2946,122 @@ async def test_auto_versioning_sha256_mtime_bump_and_api_me(temp_db, tmp_path):
     me = await apt_router.api_me(user=admin)
     assert me["app_info"]["version"].startswith("1.5.")
     assert me["app_info"]["version_label"].startswith("Last update ")
+
+
+@pytest.mark.asyncio
+async def test_housing_service_heating_fixed_nonfixed_history_stats_reminders_and_tenant_isolation(temp_db, monkeypatch):
+    fam = await crud.create_family("Семья Теплофикация")
+    apt = await crud.create_apartment("105", fam.id, enabled_meters=["cold_water"])
+    await crud.get_or_create_user(201, name="Владелец", role="landlord", family_id=fam.id)
+    u_t, _ = await crud.get_or_create_user(301, name="Наниматель", role="tenant", family_id=fam.id)
+    await crud.link_user_to_apartment(apt.id, u_t.id, role="tenant")
+
+    ll = WebAppUser(telegram_id=201, role="landlord", family_id=fam.id, name="Владелец")
+    tenant = WebAppUser(telegram_id=301, role="tenant", family_id=fam.id, name="Наниматель")
+    req = make_request()
+
+    monkeypatch.setattr(apt_router, "local_today", lambda: datetime.date(2026, 12, 10))
+    monkeypatch.setattr(read_router, "local_today", lambda: datetime.date(2026, 12, 10))
+    monkeypatch.setattr(calculations, "local_today", lambda: datetime.date(2026, 12, 10))
+    monkeypatch.setattr(config, "local_today", lambda: datetime.date(2026, 12, 10))
+
+    # 1. Fixed heating (3200.6 -> 3201) + historical fixed tariff (2900 in 2025)
+    cfg_fix = await apt_router.api_update_housing_services(
+        apt.id,
+        HousingServicesBody(
+            heating_enabled=True,
+            heating_fixed=True,
+            heating_rate="3200.6",
+            effective_year=2026,
+            effective_month=1,
+        ),
+        user=ll,
+    )
+    assert cfg_fix["ok"] is True and cfg_fix["updated_tariffs"] == 1
+
+    # Fixed heating appears in housing tariff history and accepts past tariffs
+    ok_th = await apt_router.api_add_historical_tariffs(
+        apt.id,
+        HistoricalTariffsBody(year=2025, month=1, tariffs={"heating": "2899.5"}),
+        user=ll,
+    )
+    assert ok_th["ok"] is True
+    h_hist = await apt_router.api_tariff_history(apt.id, category="housing", user=ll)
+    heat_items = [i for i in h_hist["items"] if i["tariff_type"] == "heating"]
+    assert len(heat_items) == 2
+    assert heat_items[0]["is_active"] is True and heat_items[0]["rate"] == 3201.0
+    assert heat_items[1]["is_active"] is False and heat_items[1]["rate"] == 2900.0
+
+    # Fixed heating is rejected in manual submit and in "История показаний"
+    with pytest.raises(HTTPException) as exc_fix_sub:
+        await read_router.api_submit_housing_services(
+            apt.id, HousingChargeSubmitBody(heating="3300"), req, user=ll
+        )
+    assert exc_fix_sub.value.status_code == 400
+    with pytest.raises(HTTPException) as exc_fix_hr:
+        await read_router.api_submit_historical_readings(
+            apt.id, HistoricalReadingsBody(year=2025, month=11, heating="2950"), user=ll
+        )
+    assert exc_fix_hr.value.status_code == 400
+
+    # 2. Switch heating to non-fixed (with reference 3201): disappears from housing tariff history,
+    # accepts manual submit & historical readings
+    await apt_router.api_update_housing_services(
+        apt.id,
+        HousingServicesBody(
+            heating_enabled=True,
+            heating_fixed=False,
+            heating_rate="3201",
+            effective_year=2026,
+            effective_month=1,
+        ),
+        user=ll,
+    )
+    h_hist_nf = await apt_router.api_tariff_history(apt.id, category="housing", user=ll)
+    assert h_hist_nf["items"] == []
+
+    sub_cur = await read_router.api_submit_housing_services(
+        apt.id, HousingChargeSubmitBody(heating="3450.4"), req, user=ll
+    )
+    assert sub_cur["ok"] is True and sub_cur["saved_amounts"]["heating"] == 3450
+
+    sub_old = await read_router.api_submit_historical_readings(
+        apt.id, HistoricalReadingsBody(year=2026, month=10, heating="2750.5"), user=ll
+    )
+    assert sub_old["ok"] is True
+    assert sub_old["billing"]["housing_services"]["heating"]["amount"] == 2751
+
+    # 3. Landlord detail & statistics include heating; tenant does NOT see heating
+    ll_detail = await apt_router.api_apartment_detail(apt.id, user=ll)
+    assert ll_detail["apartment"]["heating_enabled"] is True
+    assert ll_detail["apartment"]["heating_fixed"] is False
+    assert ll_detail["billing"]["housing_services"]["heating"]["amount"] == 3450
+    assert ll_detail["billing"]["grand_total"] == 3450
+
+    ll_stats = await read_router.api_statistics(apt.id, user=ll)
+    assert any(r["id"] == "heating" and r.get("is_service") for r in ll_stats["available_resources"])
+    assert ll_stats["monthly"]["2026-10"]["housing_services"]["heating"]["amount"] == 2751
+
+    t_detail = await apt_router.api_apartment_detail(apt.id, user=tenant)
+    assert t_detail["billing"]["housing_services"] == {}
+    assert t_detail["billing"]["grand_total"] == 0
+    t_stats = await read_router.api_statistics(apt.id, user=tenant)
+    assert not any(r["id"] == "heating" for r in t_stats["available_resources"])
+
+    # 4. Submission day & consolidated same-day reminder (owner gets water + heating, tenant only water)
+    await apt_router.api_update_settings(
+        apt.id,
+        ApartmentSettingsBody(water_submission_day=15, heating_submission_day=15),
+        user=ll,
+    )
+    # Use a month where heating has no charge yet (Nov 2026)
+    bot = DummyBot()
+    await scheduler.check_meter_reminders(bot, today=datetime.date(2026, 11, 15))
+    owner_msgs = [m for m in bot.sent if m["chat_id"] == 201]
+    tenant_msgs = [m for m in bot.sent if m["chat_id"] == 301]
+    assert len(owner_msgs) == 1
+    assert "водомеров" in owner_msgs[0]["text"]
+    assert "Теплофикация" in owner_msgs[0]["text"]
+    assert len(tenant_msgs) == 1
+    assert "водомеров" in tenant_msgs[0]["text"]
+    assert "Теплофикация" not in tenant_msgs[0]["text"]

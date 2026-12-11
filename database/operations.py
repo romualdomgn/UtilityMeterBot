@@ -788,6 +788,7 @@ async def update_apartment_settings_atomic(
     kapremont_submission_day: int | None = None,
     garbage_submission_day: int | None = None,
     management_company_submission_day: int | None = None,
+    heating_submission_day: int | None = None,
     number: str | None = None,
     property_type: str | None = None,
     enabled_meters: Iterable[str] | None = None,
@@ -845,6 +846,8 @@ async def update_apartment_settings_atomic(
             apt.garbage_submission_day = garbage_submission_day
         if not use_partial or "management_company_submission_day" in fields_set:
             apt.management_company_submission_day = management_company_submission_day
+        if not use_partial or "heating_submission_day" in fields_set:
+            apt.heating_submission_day = heating_submission_day
 
         inserted_tariffs = 0
         month_start = datetime.date(effective_from.year, effective_from.month, 1)
@@ -1152,7 +1155,7 @@ async def update_housing_services_atomic(
     effective_from: datetime.date,
     changed_by: int,
 ) -> int:
-    """Update kapremont / garbage / management_company toggles and upsert rounded ruble tariffs."""
+    """Update kapremont / garbage / management_company / heating toggles and upsert rounded ruble tariffs."""
     month_start = datetime.date(effective_from.year, effective_from.month, 1)
     next_month = (
         datetime.date(effective_from.year + 1, 1, 1)

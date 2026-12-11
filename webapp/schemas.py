@@ -59,6 +59,7 @@ class ApartmentSettingsBody(BaseModel):
     kapremont_submission_day: int | None = None
     garbage_submission_day: int | None = None
     management_company_submission_day: int | None = None
+    heating_submission_day: int | None = None
     tariffs: dict[str, str | float | int | None] = {}
     tariff_effective_year: int | None = Field(default=None, ge=1900, le=2100)
     tariff_effective_month: int | None = Field(default=None, ge=1, le=12)
@@ -86,6 +87,9 @@ class HousingServicesBody(BaseModel):
     management_company_enabled: bool = False
     management_company_fixed: bool = True
     management_company_rate: str | float | int | None = None
+    heating_enabled: bool = False
+    heating_fixed: bool = True
+    heating_rate: str | float | int | None = None
     effective_year: int = Field(ge=1900, le=2100)
     effective_month: int = Field(ge=1, le=12)
 
@@ -94,6 +98,7 @@ class HousingChargeSubmitBody(BaseModel):
     kapremont: str | float | int | None = None
     garbage: str | float | int | None = None
     management_company: str | float | int | None = None
+    heating: str | float | int | None = None
     force: bool = False
 
 
@@ -111,6 +116,7 @@ class HistoricalReadingsBody(BaseModel):
     kapremont: str | float | int | None = None
     garbage: str | float | int | None = None
     management_company: str | float | int | None = None
+    heating: str | float | int | None = None
     force_replace: bool = False
     allow_chronology_override: bool = False
 
@@ -312,6 +318,9 @@ def serialize_apartment(
         "management_company_enabled": bool(getattr(apt, "management_company_enabled", False)),
         "management_company_fixed": bool(getattr(apt, "management_company_fixed", True)),
         "management_company_submission_day": getattr(apt, "management_company_submission_day", None),
+        "heating_enabled": bool(getattr(apt, "heating_enabled", False)),
+        "heating_fixed": bool(getattr(apt, "heating_fixed", True)),
+        "heating_submission_day": getattr(apt, "heating_submission_day", None),
         "sort_order": getattr(apt, "sort_order", 0),
     }
 

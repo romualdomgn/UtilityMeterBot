@@ -404,6 +404,7 @@ async def api_update_settings(
         body.kapremont_submission_day,
         body.garbage_submission_day,
         body.management_company_submission_day,
+        body.heating_submission_day,
     ):
         if val is not None and not (1 <= val <= 31):
             raise HTTPException(400, "День подачи должен быть от 1 до 31")
@@ -448,6 +449,7 @@ async def api_update_settings(
             kapremont_submission_day=body.kapremont_submission_day,
             garbage_submission_day=body.garbage_submission_day,
             management_company_submission_day=body.management_company_submission_day,
+            heating_submission_day=body.heating_submission_day,
             tariffs=parsed_tariffs,
             changed_by=user.telegram_id,
             effective_from=effective_from,
@@ -483,6 +485,7 @@ _TARIFF_DISPLAY_ORDER: dict[str, int] = {
             "kapremont",
             "garbage",
             "management_company",
+            "heating",
         )
     )
 }
@@ -502,11 +505,13 @@ async def api_update_housing_services(
         "kapremont": {"enabled": body.kapremont_enabled, "fixed": body.kapremont_fixed},
         "garbage": {"enabled": body.garbage_enabled, "fixed": body.garbage_fixed},
         "management_company": {"enabled": body.management_company_enabled, "fixed": body.management_company_fixed},
+        "heating": {"enabled": body.heating_enabled, "fixed": body.heating_fixed},
     }
     raw_rates = {
         "kapremont": body.kapremont_rate,
         "garbage": body.garbage_rate,
         "management_company": body.management_company_rate,
+        "heating": body.heating_rate,
     }
     parsed_rates: dict[str, Decimal] = {}
     for svc, raw_val in raw_rates.items():

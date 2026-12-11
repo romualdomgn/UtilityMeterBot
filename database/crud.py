@@ -59,6 +59,9 @@ ALLOWED_APARTMENT_FIELDS = frozenset({
     "management_company_enabled",
     "management_company_fixed",
     "management_company_submission_day",
+    "heating_enabled",
+    "heating_fixed",
+    "heating_submission_day",
     "sort_order",
 })
 

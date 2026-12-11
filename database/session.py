@@ -52,6 +52,9 @@ APARTMENT_MIGRATIONS = (
     ("management_company_enabled", "ALTER TABLE apartments ADD COLUMN management_company_enabled BOOLEAN NOT NULL DEFAULT 0"),
     ("management_company_fixed", "ALTER TABLE apartments ADD COLUMN management_company_fixed BOOLEAN NOT NULL DEFAULT 1"),
     ("management_company_submission_day", "ALTER TABLE apartments ADD COLUMN management_company_submission_day INTEGER"),
+    ("heating_enabled", "ALTER TABLE apartments ADD COLUMN heating_enabled BOOLEAN NOT NULL DEFAULT 0"),
+    ("heating_fixed", "ALTER TABLE apartments ADD COLUMN heating_fixed BOOLEAN NOT NULL DEFAULT 1"),
+    ("heating_submission_day", "ALTER TABLE apartments ADD COLUMN heating_submission_day INTEGER"),
 )
 
 METER_READING_MIGRATIONS = (

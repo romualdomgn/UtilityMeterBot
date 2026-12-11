@@ -41,10 +41,12 @@ ALL_TARIFF_TYPES = ALL_METERS + (SEWERAGE_TARIFF,)
 SERVICE_KAPREMONT = "kapremont"
 SERVICE_GARBAGE = "garbage"
 SERVICE_MANAGEMENT_COMPANY = "management_company"
+SERVICE_HEATING = "heating"
 ALL_HOUSING_SERVICES = (
     SERVICE_KAPREMONT,
     SERVICE_GARBAGE,
     SERVICE_MANAGEMENT_COMPANY,
+    SERVICE_HEATING,
 )
 ALL_EXTENDED_TARIFF_TYPES = ALL_TARIFF_TYPES + ALL_HOUSING_SERVICES
 
@@ -124,18 +126,21 @@ HOUSING_SERVICE_LABELS = {
     SERVICE_KAPREMONT: "🛠 Капремонт",
     SERVICE_GARBAGE: "🗑 Вывоз мусора",
     SERVICE_MANAGEMENT_COMPANY: "🏢 Управляющая компания",
+    SERVICE_HEATING: "🌡 Теплофикация",
 }
 
 HOUSING_SERVICE_PLAIN_LABELS = {
     SERVICE_KAPREMONT: "Капремонт",
     SERVICE_GARBAGE: "Вывоз мусора",
     SERVICE_MANAGEMENT_COMPANY: "Управляющая компания",
+    SERVICE_HEATING: "Теплофикация",
 }
 
 HOUSING_SERVICE_SHORT_LABELS = {
     SERVICE_KAPREMONT: "Капремонт",
     SERVICE_GARBAGE: "Вывоз мусора",
     SERVICE_MANAGEMENT_COMPANY: "УК",
+    SERVICE_HEATING: "Теплофикация",
 }
 
 TARIFF_LABELS = {
@@ -380,6 +385,9 @@ class Apartment(Base):
     management_company_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     management_company_fixed: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     management_company_submission_day: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    heating_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    heating_fixed: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    heating_submission_day: Mapped[int | None] = mapped_column(Integer, nullable=True)
     sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at: Mapped[datetime.datetime] = mapped_column(
         DateTime, default=utcnow_naive, nullable=False
@@ -608,7 +616,7 @@ class ServiceCharge(Base):
 
 
 def get_apartment_housing_services(apt: Apartment | None) -> dict[str, dict]:
-    """Return normalized config for kapremont, garbage, and management_company."""
+    """Return normalized config for kapremont, garbage, management_company, and heating."""
     if apt is None:
         return {
             svc: {"enabled": False, "fixed": True, "submission_day": None}
@@ -629,5 +637,10 @@ def get_apartment_housing_services(apt: Apartment | None) -> dict[str, dict]:
             "enabled": bool(getattr(apt, "management_company_enabled", False)),
             "fixed": bool(getattr(apt, "management_company_fixed", True)),
             "submission_day": getattr(apt, "management_company_submission_day", None),
+        },
+        SERVICE_HEATING: {
+            "enabled": bool(getattr(apt, "heating_enabled", False)),
+            "fixed": bool(getattr(apt, "heating_fixed", True)),
+            "submission_day": getattr(apt, "heating_submission_day", None),
         },
     }
